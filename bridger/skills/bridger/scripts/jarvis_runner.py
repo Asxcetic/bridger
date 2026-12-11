@@ -699,25 +699,93 @@ def resolve_jarvis_project(
     return requested_project
 
 
+
+PROJECT_CHATS_REGISTRY = os.path.expanduser("~/.antigem_bridge/project_chats.json")
+
+
+def _load_project_chats_registry(path: str = PROJECT_CHATS_REGISTRY) -> dict:
+    try:
+        if os.path.isfile(path):
+            with open(path, "r", encoding="utf-8") as f:
+                obj = json.load(f)
+            if isinstance(obj, dict):
+                return obj
+    except Exception:
+        pass
+    return {}
+
+
+def _save_project_chats_registry(data: dict, path: str = PROJECT_CHATS_REGISTRY) -> None:
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        tmp = f"{path}.tmp.{os.getpid()}"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+    except Exception:
+        pass
+
+
+def _find_reusable_project_chat(client: JarvisMcpClient, agent: str, project: str, title: str) -> str | None:
+    """Return an idle existing [Bridge] <project> chat_id for (agent, project), if available."""
+    key = f"{agent.lower()}:{project.strip().casefold()}"
+    reg = _load_project_chats_registry()
+    candidates: list[str] = []
+    entry = reg.get(key)
+    if isinstance(entry, dict) and entry.get("chat_id"):
+        candidates.append(str(entry["chat_id"]))
+
+    try:
+        listed_raw = client.call_tool("jarvis_list_chats", {"agent": agent, "project": project, "limit": 25})
+        listed_obj = try_json(listed_raw) or {}
+        chats = listed_obj.get("chats") if isinstance(listed_obj, dict) else []
+        if isinstance(chats, list):
+            for c in chats:
+                if not isinstance(c, dict):
+                    continue
+                cid = str(c.get("id") or "").strip()
+                ctitle = str(c.get("title") or "").strip()
+                if cid and ctitle.casefold().startswith(title.casefold()) and cid not in candidates:
+                    candidates.append(cid)
+    except Exception:
+        pass
+
+    for cid in candidates:
+        try:
+            gc_raw = client.call_tool("jarvis_get_chat", {"id": cid})
+            gc_obj = try_json(gc_raw)
+            if isinstance(gc_obj, dict) and gc_obj.get("id") and gc_obj.get("running") is not True:
+                return cid
+        except Exception:
+            continue
+    return None
+
+
 def run_via_jarvis(args: argparse.Namespace, prompt_text: str) -> int:
     project = args.project or DEFAULT_PROJECT
     parent_project: str | None = None
     parent_dir: str | None = None
     bridge_dir: str | None = None
 
+    reuse_project_chat = os.environ.get("BRIDGER_REUSE_PROJECT_CHAT", "1").strip().lower() not in ("0", "false", "no", "off")
     if project.casefold().startswith(BRIDGE_PROJECT_PREFIX.casefold()):
         target_project = project[len(BRIDGE_PROJECT_PREFIX):].strip()
         if not target_project:
             raise McpUnavailableError("Project name missing after 'Gemini Bridge - '")
-        parent_project = target_project
-        try:
-            project, bridge_dir = ensure_project_bridge_workspace(target_project)
-            parent_dir = os.path.dirname(bridge_dir)
-        except ProjectWorkspaceError as exc:
-            print(
-                f"[jarvis_runner] Warning: {exc}; falling back via jarvis_ide_list_projects",
-                file=sys.stderr,
-            )
+        if reuse_project_chat:
+            project = target_project
+            parent_project = target_project
+        else:
+            parent_project = target_project
+            try:
+                project, bridge_dir = ensure_project_bridge_workspace(target_project)
+                parent_dir = os.path.dirname(bridge_dir)
+            except ProjectWorkspaceError as exc:
+                print(
+                    f"[jarvis_runner] Warning: {exc}; falling back via jarvis_ide_list_projects",
+                    file=sys.stderr,
+                )
 
     server_url, headers = load_jarvis_config(args.config)
     client = JarvisMcpClient(server_url, headers)
@@ -744,31 +812,68 @@ def run_via_jarvis(args: argparse.Namespace, prompt_text: str) -> int:
         headless_guard=not getattr(args, "no_headless_guard", False),
     )
     task_mode = getattr(args, "mode", "agent") or "agent"
-    start_args: dict = {
-        "agent": args.agent,
-        "goal": effective_prompt,
-        "title": derive_title(args.title, mode=task_mode),
-        "open": not args.no_open,
-        "project": project,
-    }
-    if args.model:
-        start_args["model"] = args.model
+    chat_title = f"[Bridge] {project}" if reuse_project_chat else derive_title(args.title, mode=task_mode)
+    task_id = None
 
-    try:
-        start_raw = client.call_tool("jarvis_task_start", start_args)
-    except McpToolError as exc:
-        raise McpUnavailableError(str(exc)) from exc
+    if reuse_project_chat:
+        existing_cid = _find_reusable_project_chat(client, args.agent, project, chat_title)
+        if existing_cid:
+            try:
+                client.call_tool(
+                    "jarvis_send_to_chat",
+                    {
+                        "id": existing_cid,
+                        "message": effective_prompt,
+                        "reason": "continues_that_chats_work",
+                    },
+                )
+                task_id = existing_cid
+                print(
+                    f"[jarvis_runner] Reused persistent UI chat {task_id} (agent={args.agent}, project={project!r}, title={chat_title!r})",
+                    file=sys.stderr,
+                )
+            except (McpUnavailableError, McpToolError) as exc:
+                print(
+                    f"[jarvis_runner] Warning: jarvis_send_to_chat failed for {existing_cid} ({exc}); starting fresh chat",
+                    file=sys.stderr,
+                )
 
-    start_obj = try_json(start_raw)
-    if not start_obj:
-        raise McpUnavailableError(f"Unexpected jarvis_task_start response: {start_raw[:300]}")
-
-    task_id = start_obj.get("task_id") or start_obj.get("id") or start_obj.get("chat_id")
     if not task_id:
-        raise McpUnavailableError(f"No task_id in jarvis_task_start response: {start_raw[:300]}")
+        start_args: dict = {
+            "agent": args.agent,
+            "goal": effective_prompt,
+            "title": chat_title,
+            "open": not args.no_open,
+            "project": project,
+        }
+        if args.model:
+            start_args["model"] = args.model
+
+        try:
+            start_raw = client.call_tool("jarvis_task_start", start_args)
+        except McpToolError as exc:
+            raise McpUnavailableError(str(exc)) from exc
+
+        start_obj = try_json(start_raw)
+        if not start_obj:
+            raise McpUnavailableError(f"Unexpected jarvis_task_start response: {start_raw[:300]}")
+
+        task_id = start_obj.get("task_id") or start_obj.get("id") or start_obj.get("chat_id")
+        if not task_id:
+            raise McpUnavailableError(f"No task_id in jarvis_task_start response: {start_raw[:300]}")
+
+        if reuse_project_chat:
+            reg = _load_project_chats_registry()
+            reg[f"{args.agent.lower()}:{project.strip().casefold()}"] = {
+                "chat_id": task_id,
+                "title": chat_title,
+                "project": project,
+                "agent": args.agent,
+            }
+            _save_project_chats_registry(reg)
 
     print(
-        f"[jarvis_runner] Started UI task {task_id} (agent={args.agent}, project={project!r}, title={start_args['title']!r})",
+        f"[jarvis_runner] Active UI task {task_id} (agent={args.agent}, project={project!r}, title={chat_title!r})",
         file=sys.stderr,
     )
 
@@ -946,6 +1051,7 @@ def _is_bridge_chat(chat: dict) -> bool:
         or (proj == "bridger")
         or proj.startswith("bridger-")
         or title.startswith("[bridger")
+        or title.startswith("[bridge]")
         or title.startswith("[gemini]")
     )
 

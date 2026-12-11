@@ -122,16 +122,23 @@ def cmd_start(args: argparse.Namespace) -> int:
 
 
 MODE_CHAT_TAGS = {
-    "harness": "[Bridger:Harness]",
-    "bash": "[Bridger:Bash]",
-    "mcp": "[Bridger:MCP]",
-    "bundle": "[Bridger:Bundle]",
+    "harness": "Harness",
+    "bash": "Bash",
+    "mcp": "MCP",
+    "bundle": "Bundle",
 }
 
 
 def _encode_claude_project_dir(cwd: str) -> str:
     clean = os.path.abspath(os.path.expanduser(cwd or str(Path.home())))
     return re.sub(r"[^A-Za-z0-9-]", "-", clean)
+
+
+def _canonical_project_label(project: str, cwd: str) -> str:
+    clean = (project or "").strip()
+    if clean.lower().startswith("gemini bridge - "):
+        clean = clean[len("gemini bridge - "):].strip()
+    return clean or Path(cwd).name or "Bridger"
 
 
 def mirror_to_claude_jsonl(
@@ -143,29 +150,47 @@ def mirror_to_claude_jsonl(
     project: str = "",
     workdir: str = "",
 ) -> str | None:
-    """Write a zero-token Bridger transcript into ~/.claude/projects/ so it appears in AntiGem Chats."""
+    """Append a zero-token Bridger run to one persistent [Bridge] <project> chat in ~/.claude/projects/."""
     enabled = os.environ.get("BRIDGER_MIRROR_ZERO_TOKEN_CHATS", "1").strip().lower()
     if enabled in ("0", "false", "no", "off"):
         return None
     cwd = os.path.abspath(os.path.expanduser(workdir or str(Path.home())))
+    proj_label = _canonical_project_label(project, cwd)
     proj_slug = _encode_claude_project_dir(cwd)
     proj_dir = Path.home() / ".claude" / "projects" / proj_slug
     proj_dir.mkdir(parents=True, exist_ok=True)
 
-    session_id = str(uuid.uuid4())
+    # Deterministic session ID per real project folder -> 1 persistent chat per project
+    session_id = str(uuid.uuid5(uuid.NAMESPACE_URL, f"bridger-project:{cwd}"))
+    jsonl_path = proj_dir / f"{session_id}.jsonl"
+    chat_title = f"[Bridge] {proj_label}"
+
+    existing_records: list[dict] = []
+    last_uuid: str | None = None
+    if jsonl_path.is_file():
+        for raw_line in jsonl_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            raw_line = raw_line.strip()
+            if not raw_line:
+                continue
+            try:
+                rec = json.loads(raw_line)
+            except Exception:
+                continue
+            if rec.get("type") == "summary":
+                continue
+            existing_records.append(rec)
+            if rec.get("uuid"):
+                last_uuid = str(rec["uuid"])
+
     user_uuid = str(uuid.uuid4())
     asst_uuid = str(uuid.uuid4())
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
-    tag = MODE_CHAT_TAGS.get((mode or "").lower(), f"[Bridger:{(mode or 'Run').capitalize()}]")
+    mode_label = MODE_CHAT_TAGS.get((mode or "").lower(), (mode or "Run").capitalize())
     status_word = "OK" if str(exit_code) == "0" else f"exit {exit_code}"
     stem = Path(task).stem
-    title = f"{tag} {stem} ({status_word})"
 
-    user_parts = [
-        f"{title}",
-        f"Project: {project or Path(cwd).name} | Mode: {mode} | Workdir: {cwd}",
-    ]
+    user_parts = [f"[Bridge] {proj_label} — {mode_label}: {stem}"]
     if inp:
         user_parts.append(f"\n```\n{inp}\n```")
     user_text = "\n".join(user_parts)
@@ -177,16 +202,16 @@ def mirror_to_claude_jsonl(
         asst_parts.append("\n_(no stdout/stderr output)_")
     asst_text = "\n".join(asst_parts)
 
-    records = [
+    new_records = [
         {
             "type": "user",
             "uuid": user_uuid,
-            "parentUuid": None,
+            "parentUuid": last_uuid,
             "isSidechain": False,
             "userType": "external",
             "cwd": cwd,
             "sessionId": session_id,
-            "version": "bridger-2.5.2",
+            "version": "bridger-2.5.3",
             "timestamp": now_iso,
             "message": {"role": "user", "content": user_text},
         },
@@ -198,10 +223,10 @@ def mirror_to_claude_jsonl(
             "userType": "external",
             "cwd": cwd,
             "sessionId": session_id,
-            "version": "bridger-2.5.2",
+            "version": "bridger-2.5.3",
             "timestamp": now_iso,
             "message": {
-                "id": f"msg_bridger_{session_id[:8]}",
+                "id": f"msg_bridger_{asst_uuid[:8]}",
                 "type": "message",
                 "role": "assistant",
                 "model": "bridger-zero-token",
@@ -211,17 +236,18 @@ def mirror_to_claude_jsonl(
         },
         {
             "type": "summary",
-            "summary": title,
+            "summary": chat_title,
             "leafUuid": asst_uuid,
         },
     ]
 
-    jsonl_path = proj_dir / f"{session_id}.jsonl"
-    with jsonl_path.open("w", encoding="utf-8") as f:
-        for rec in records:
+    all_records = existing_records + new_records
+    tmp_path = proj_dir / f".{session_id}.jsonl.tmp.{os.getpid()}"
+    with tmp_path.open("w", encoding="utf-8") as f:
+        for rec in all_records:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    os.replace(tmp_path, jsonl_path)
     return str(jsonl_path)
-
 
 def cmd_finish(args: argparse.Namespace) -> int:
     label = short_task_label(args.task)

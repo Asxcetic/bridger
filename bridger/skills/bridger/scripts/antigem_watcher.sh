@@ -50,6 +50,7 @@ _load_env_defaults() {
       KEEP_JARVIS_UI_CHAT)  if [[ -z "${KEEP_JARVIS_UI_CHAT:-}" ]]; then KEEP_JARVIS_UI_CHAT="$val"; fi ;;
       BRIDGER_ALL_AGENTS_IN_UI) if [[ -z "${BRIDGER_ALL_AGENTS_IN_UI:-}" ]]; then BRIDGER_ALL_AGENTS_IN_UI="$val"; fi ;;
       BRIDGER_MIRROR_ZERO_TOKEN_CHATS) if [[ -z "${BRIDGER_MIRROR_ZERO_TOKEN_CHATS:-}" ]]; then BRIDGER_MIRROR_ZERO_TOKEN_CHATS="$val"; fi ;;
+      BRIDGER_REUSE_PROJECT_CHAT) if [[ -z "${BRIDGER_REUSE_PROJECT_CHAT:-}" ]]; then BRIDGER_REUSE_PROJECT_CHAT="$val"; fi ;;
     esac
   done < "$env_path"
 }
@@ -92,6 +93,7 @@ SHOW_IN_UI="1"
 export KEEP_JARVIS_UI_CHAT="${KEEP_JARVIS_UI_CHAT:-1}"
 export BRIDGER_ALL_AGENTS_IN_UI="${BRIDGER_ALL_AGENTS_IN_UI:-1}"
 export BRIDGER_MIRROR_ZERO_TOKEN_CHATS="${BRIDGER_MIRROR_ZERO_TOKEN_CHATS:-1}"
+export BRIDGER_REUSE_PROJECT_CHAT="${BRIDGER_REUSE_PROJECT_CHAT:-1}"
 JARVIS_RUNNER="${JARVIS_RUNNER:-$LOCAL_DIR/jarvis_runner.py}"
 DIRECT_MCP_RUNNER="${DIRECT_MCP_RUNNER:-$LOCAL_DIR/direct_mcp_runner.py}"
 BRIDGER_HARNESS="${BRIDGER_HARNESS:-$LOCAL_DIR/bridger_harness.py}"
@@ -835,14 +837,25 @@ process_task() {
       ;;
     agent|*)
       if [[ -n "$TASK_PROJECT" ]]; then
-        task_project="Gemini Bridge - $TASK_PROJECT"
-        ensure_out="$(python3 "$JARVIS_RUNNER" --ensure-project "$TASK_PROJECT" 2>&1)"
-        prep_rc=$?
-        if [[ "$prep_rc" -eq 0 ]]; then
-          task_project="${ensure_out%%$'\n'*}"
-          task_workdir="${ensure_out#*$'\n'}"
+        if [[ "$BRIDGER_REUSE_PROJECT_CHAT" == "1" ]]; then
+          ensure_out="$(resolve_project_workdir "$TASK_PROJECT" 2>&1)"
+          prep_rc=$?
+          if [[ "$prep_rc" -eq 0 ]]; then
+            task_project="${ensure_out%%$'\n'*}"
+            task_workdir="${ensure_out#*$'\n'}"
+          else
+            task_project="$TASK_PROJECT"
+          fi
         else
-          echo "[$stamp] Warning: --ensure-project failed ($ensure_out); continuing with $task_project for IDE fallback" >&2
+          task_project="Gemini Bridge - $TASK_PROJECT"
+          ensure_out="$(python3 "$JARVIS_RUNNER" --ensure-project "$TASK_PROJECT" 2>&1)"
+          prep_rc=$?
+          if [[ "$prep_rc" -eq 0 ]]; then
+            task_project="${ensure_out%%$'\n'*}"
+            task_workdir="${ensure_out#*$'\n'}"
+          else
+            echo "[$stamp] Warning: --ensure-project failed ($ensure_out); continuing with $task_project for IDE fallback" >&2
+          fi
         fi
       fi
       if [[ "$task_swarm" == "1" ]]; then
