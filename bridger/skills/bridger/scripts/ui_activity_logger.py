@@ -8,8 +8,10 @@ Best-effort: never fails the parent task if the local MCP bridge is unreachable.
 import argparse
 import json
 import os
+import re
 import sys
 import urllib.request
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -118,6 +120,109 @@ def cmd_start(args: argparse.Namespace) -> int:
     return 0
 
 
+
+MODE_CHAT_TAGS = {
+    "harness": "[Bridger:Harness]",
+    "bash": "[Bridger:Bash]",
+    "mcp": "[Bridger:MCP]",
+    "bundle": "[Bridger:Bundle]",
+}
+
+
+def _encode_claude_project_dir(cwd: str) -> str:
+    clean = os.path.abspath(os.path.expanduser(cwd or str(Path.home())))
+    return re.sub(r"[^A-Za-z0-9-]", "-", clean)
+
+
+def mirror_to_claude_jsonl(
+    task: str,
+    mode: str,
+    exit_code: str,
+    inp: str,
+    out: str,
+    project: str = "",
+    workdir: str = "",
+) -> str | None:
+    """Write a zero-token Bridger transcript into ~/.claude/projects/ so it appears in AntiGem Chats."""
+    enabled = os.environ.get("BRIDGER_MIRROR_ZERO_TOKEN_CHATS", "1").strip().lower()
+    if enabled in ("0", "false", "no", "off"):
+        return None
+    cwd = os.path.abspath(os.path.expanduser(workdir or str(Path.home())))
+    proj_slug = _encode_claude_project_dir(cwd)
+    proj_dir = Path.home() / ".claude" / "projects" / proj_slug
+    proj_dir.mkdir(parents=True, exist_ok=True)
+
+    session_id = str(uuid.uuid4())
+    user_uuid = str(uuid.uuid4())
+    asst_uuid = str(uuid.uuid4())
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+
+    tag = MODE_CHAT_TAGS.get((mode or "").lower(), f"[Bridger:{(mode or 'Run').capitalize()}]")
+    status_word = "OK" if str(exit_code) == "0" else f"exit {exit_code}"
+    stem = Path(task).stem
+    title = f"{tag} {stem} ({status_word})"
+
+    user_parts = [
+        f"{title}",
+        f"Project: {project or Path(cwd).name} | Mode: {mode} | Workdir: {cwd}",
+    ]
+    if inp:
+        user_parts.append(f"\n```\n{inp}\n```")
+    user_text = "\n".join(user_parts)
+
+    asst_parts = [f"**Status:** `{status_word}` (`mode={mode}`, `task={task}`)"]
+    if out:
+        asst_parts.append(f"\n```\n{out}\n```")
+    else:
+        asst_parts.append("\n_(no stdout/stderr output)_")
+    asst_text = "\n".join(asst_parts)
+
+    records = [
+        {
+            "type": "user",
+            "uuid": user_uuid,
+            "parentUuid": None,
+            "isSidechain": False,
+            "userType": "external",
+            "cwd": cwd,
+            "sessionId": session_id,
+            "version": "bridger-2.5.2",
+            "timestamp": now_iso,
+            "message": {"role": "user", "content": user_text},
+        },
+        {
+            "type": "assistant",
+            "uuid": asst_uuid,
+            "parentUuid": user_uuid,
+            "isSidechain": False,
+            "userType": "external",
+            "cwd": cwd,
+            "sessionId": session_id,
+            "version": "bridger-2.5.2",
+            "timestamp": now_iso,
+            "message": {
+                "id": f"msg_bridger_{session_id[:8]}",
+                "type": "message",
+                "role": "assistant",
+                "model": "bridger-zero-token",
+                "content": [{"type": "text", "text": asst_text}],
+                "stop_reason": "end_turn",
+            },
+        },
+        {
+            "type": "summary",
+            "summary": title,
+            "leafUuid": asst_uuid,
+        },
+    ]
+
+    jsonl_path = proj_dir / f"{session_id}.jsonl"
+    with jsonl_path.open("w", encoding="utf-8") as f:
+        for rec in records:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    return str(jsonl_path)
+
+
 def cmd_finish(args: argparse.Namespace) -> int:
     label = short_task_label(args.task)
     status_word = "OK" if str(args.exit_code) == "0" else f"exit {args.exit_code}"
@@ -168,6 +273,21 @@ def cmd_finish(args: argparse.Namespace) -> int:
         print(f"[ui_activity_logger] Logged to note '{NOTE_TITLE}' (id={note_id or 'created'})")
     except Exception as e:
         print(f"[ui_activity_logger] notes_mcp warning: {e}", file=sys.stderr)
+
+    try:
+        chat_path = mirror_to_claude_jsonl(
+            task=args.task,
+            mode=args.mode,
+            exit_code=str(args.exit_code),
+            inp=inp,
+            out=out,
+            project=getattr(args, "project", ""),
+            workdir=getattr(args, "workdir", ""),
+        )
+        if chat_path:
+            print(f"[ui_activity_logger] Mirrored zero-token chat to {chat_path}")
+    except Exception as e:
+        print(f"[ui_activity_logger] chat mirror warning: {e}", file=sys.stderr)
     return 0
 
 
@@ -184,6 +304,8 @@ def main() -> int:
     p_fin.add_argument("--exit-code", required=True)
     p_fin.add_argument("--input-file", default="")
     p_fin.add_argument("--output-file", default="")
+    p_fin.add_argument("--project", default="")
+    p_fin.add_argument("--workdir", default="")
 
     args = p.parse_args()
     return cmd_start(args) if args.cmd == "start" else cmd_finish(args)

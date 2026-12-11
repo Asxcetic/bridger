@@ -952,7 +952,7 @@ def _is_bridge_chat(chat: dict) -> bool:
 
 def _maybe_delete_ui_chat(client, chat_id: str, keep_ui_chat: bool = False) -> None:
     """Remove temporary Bridger chat from AntiGem main Chat list after transcript capture."""
-    env_keep = os.environ.get("KEEP_JARVIS_UI_CHAT", "0").strip().lower()
+    env_keep = os.environ.get("KEEP_JARVIS_UI_CHAT", "1").strip().lower()
     if keep_ui_chat or env_keep in ("1", "true", "yes", "on"):
         return
     try:

@@ -352,33 +352,37 @@ def run_cli_agent(
     elevate: str = "none",
     chat_slug: str = "",
 ) -> tuple[int, str]:
+    all_in_ui = os.environ.get("BRIDGER_ALL_AGENTS_IN_UI", "1").strip().lower() not in ("0", "false", "no", "off")
+    if agent in ("agy", "claude", "codex", "opencode") and (agent == "agy" or all_in_ui):
+        if jarvis_runner and os.path.isfile(jarvis_runner):
+            with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as tf:
+                tf.write(prompt_text)
+                pfile = tf.name
+            try:
+                proc = subprocess.run(
+                    [sys.executable, jarvis_runner, "--agent", agent, "--mode", ("swarm" if swarm else "harness"), "--title", task_name, "--project", project_name, "--cwd", str(exec_dir), "--elevate", elevate, "--chat", chat_slug, "--prompt-file", pfile],
+                    cwd=str(exec_dir),
+                    capture_output=True,
+                    text=True,
+                    timeout=900,
+                )
+                combined = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
+                if proc.returncode == 0 or agent == "agy":
+                    return proc.returncode, combined
+            finally:
+                try:
+                    os.unlink(pfile)
+                except OSError:
+                    pass
+        elif agent == "agy":
+            return 1, f"[bridger_harness] ERROR: jarvis_runner.py not found at {jarvis_runner}"
+
     if agent == "claude":
         cmd = ["claude", "-p", prompt_text]
     elif agent == "codex":
         cmd = ["codex", "exec", prompt_text]
     elif agent == "opencode":
         cmd = ["opencode", "run", prompt_text]
-    elif agent == "agy":
-        if not jarvis_runner or not os.path.isfile(jarvis_runner):
-            return 1, f"[bridger_harness] ERROR: jarvis_runner.py not found at {jarvis_runner}"
-        with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as tf:
-            tf.write(prompt_text)
-            pfile = tf.name
-        try:
-            proc = subprocess.run(
-                [sys.executable, jarvis_runner, "--agent", "agy", "--mode", ("swarm" if swarm else "harness"), "--title", task_name, "--project", project_name, "--cwd", str(exec_dir), "--elevate", elevate, "--chat", chat_slug, "--prompt-file", pfile],
-                cwd=str(exec_dir),
-                capture_output=True,
-                text=True,
-                timeout=900,
-            )
-            combined = ((proc.stdout or "") + ("\n" + proc.stderr if proc.stderr else "")).strip()
-            return proc.returncode, combined
-        finally:
-            try:
-                os.unlink(pfile)
-            except OSError:
-                pass
     else:
         cmd = [agent, prompt_text]
 

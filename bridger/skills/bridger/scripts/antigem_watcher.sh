@@ -48,6 +48,8 @@ _load_env_defaults() {
       EMAIL_FORMAT)         if [[ -z "${EMAIL_FORMAT:-}" ]]; then EMAIL_FORMAT="${val,,}"; fi ;;
       OUTBOX_ARCHIVE_HOURS) if [[ -z "${OUTBOX_ARCHIVE_HOURS:-}" ]]; then OUTBOX_ARCHIVE_HOURS="$val"; fi ;;
       KEEP_JARVIS_UI_CHAT)  if [[ -z "${KEEP_JARVIS_UI_CHAT:-}" ]]; then KEEP_JARVIS_UI_CHAT="$val"; fi ;;
+      BRIDGER_ALL_AGENTS_IN_UI) if [[ -z "${BRIDGER_ALL_AGENTS_IN_UI:-}" ]]; then BRIDGER_ALL_AGENTS_IN_UI="$val"; fi ;;
+      BRIDGER_MIRROR_ZERO_TOKEN_CHATS) if [[ -z "${BRIDGER_MIRROR_ZERO_TOKEN_CHATS:-}" ]]; then BRIDGER_MIRROR_ZERO_TOKEN_CHATS="$val"; fi ;;
     esac
   done < "$env_path"
 }
@@ -87,7 +89,9 @@ if ! [[ "$OUTBOX_ARCHIVE_HOURS" =~ ^[1-9][0-9]*$ ]]; then
 fi
 CHATS_SYNC_EVERY="${CHATS_SYNC_EVERY:-6}"
 SHOW_IN_UI="1"
-export KEEP_JARVIS_UI_CHAT="${KEEP_JARVIS_UI_CHAT:-0}"
+export KEEP_JARVIS_UI_CHAT="${KEEP_JARVIS_UI_CHAT:-1}"
+export BRIDGER_ALL_AGENTS_IN_UI="${BRIDGER_ALL_AGENTS_IN_UI:-1}"
+export BRIDGER_MIRROR_ZERO_TOKEN_CHATS="${BRIDGER_MIRROR_ZERO_TOKEN_CHATS:-1}"
 JARVIS_RUNNER="${JARVIS_RUNNER:-$LOCAL_DIR/jarvis_runner.py}"
 DIRECT_MCP_RUNNER="${DIRECT_MCP_RUNNER:-$LOCAL_DIR/direct_mcp_runner.py}"
 BRIDGER_HARNESS="${BRIDGER_HARNESS:-$LOCAL_DIR/bridger_harness.py}"
@@ -274,6 +278,42 @@ run_agent() {
   local task_chat="${8:-}"
   local prompt_text=""
   cd "$task_workdir"
+  if [[ "$agent_name" == "agy" || ( "$BRIDGER_ALL_AGENTS_IN_UI" == "1" && ( "$agent_name" == "claude" || "$agent_name" == "codex" || "$agent_name" == "opencode" ) ) ]]; then
+    if [[ ! -f "$JARVIS_RUNNER" ]]; then
+      if [[ "$agent_name" == "agy" ]]; then
+        echo "[AntiGem Bridge] ERROR: Jarvis UI runner not found at $JARVIS_RUNNER (UI-only mode; headless fallback disabled)" >&2
+        return 1
+      fi
+    else
+      local ui_rc=0
+      local tmp_out
+      local tmp_err
+      tmp_out="$(mktemp)"
+      tmp_err="$(mktemp)"
+      if python3 "$JARVIS_RUNNER" --agent "$agent_name" --mode "$task_run_mode" --title "$task_title" --project "$task_project" --cwd "$task_workdir" --elevate "$task_elevate" --chat "$task_chat" --prompt-file "$prompt_file" >"$tmp_out" 2>"$tmp_err"; then
+        cat "$tmp_out"
+        rm -f "$tmp_out" "$tmp_err"
+        return 0
+      else
+        ui_rc=$?
+        if [[ -s "$tmp_out" ]]; then
+          cat "$tmp_out"
+        fi
+        if [[ "$agent_name" == "agy" ]]; then
+          echo "[AntiGem Bridge] Jarvis UI runner failed (exit_code=$ui_rc); UI-only mode enabled (no headless CLI fallback)." >&2
+          if [[ -s "$tmp_err" ]]; then
+            echo "[AntiGem Bridge] jarvis_runner.py stderr:" >&2
+            cat "$tmp_err" >&2
+          fi
+          rm -f "$tmp_out" "$tmp_err"
+          return "$ui_rc"
+        fi
+        echo "[AntiGem Bridge] Jarvis UI runner failed for $agent_name (exit_code=$ui_rc); falling back to CLI." >&2
+        rm -f "$tmp_out" "$tmp_err"
+      fi
+    fi
+  fi
+
   case "$agent_name" in
     claude)
       prompt_text="$(cat "$prompt_file")"
@@ -286,34 +326,6 @@ run_agent() {
     opencode)
       prompt_text="$(cat "$prompt_file")"
       opencode run "$prompt_text"
-      ;;
-    agy)
-      if [[ ! -f "$JARVIS_RUNNER" ]]; then
-        echo "[AntiGem Bridge] ERROR: Jarvis UI runner not found at $JARVIS_RUNNER (UI-only mode; headless fallback disabled)" >&2
-        return 1
-      fi
-      local ui_rc=0
-      local tmp_out
-      local tmp_err
-      tmp_out="$(mktemp)"
-      tmp_err="$(mktemp)"
-      if python3 "$JARVIS_RUNNER" --agent agy --mode "$task_run_mode" --title "$task_title" --project "$task_project" --cwd "$task_workdir" --elevate "$task_elevate" --chat "$task_chat" --prompt-file "$prompt_file" >"$tmp_out" 2>"$tmp_err"; then
-        cat "$tmp_out"
-        rm -f "$tmp_out" "$tmp_err"
-        return 0
-      else
-        ui_rc=$?
-        if [[ -s "$tmp_out" ]]; then
-          cat "$tmp_out"
-        fi
-        echo "[AntiGem Bridge] Jarvis UI runner failed (exit_code=$ui_rc); UI-only mode enabled (no headless CLI fallback)." >&2
-        if [[ -s "$tmp_err" ]]; then
-          echo "[AntiGem Bridge] jarvis_runner.py stderr:" >&2
-          cat "$tmp_err" >&2
-        fi
-        rm -f "$tmp_out" "$tmp_err"
-        return "$ui_rc"
-      fi
       ;;
     *)
       prompt_text="$(cat "$prompt_file")"
@@ -750,7 +762,7 @@ process_task() {
         exit_code=$?
         ui_out_tmp="$(mktemp)"
         printf "%s" "$output" > "$ui_out_tmp"
-        python3 "$HOME/.antigem_bridge/ui_activity_logger.py" finish --task "$base_name" --mode "bash" --exit-code "$exit_code" --input-file "$prompt_tmp" --output-file "$ui_out_tmp" >/dev/null 2>&1 || true
+        python3 "$HOME/.antigem_bridge/ui_activity_logger.py" finish --task "$base_name" --mode "bash" --exit-code "$exit_code" --input-file "$prompt_tmp" --output-file "$ui_out_tmp" --project "$task_project" --workdir "$task_workdir" >/dev/null 2>&1 || true
         rm -f "$ui_out_tmp"
       fi
       ;;
@@ -770,7 +782,7 @@ process_task() {
       exit_code=$?
       ui_out_tmp="$(mktemp)"
       printf "%s" "$output" > "$ui_out_tmp"
-      python3 "$HOME/.antigem_bridge/ui_activity_logger.py" finish --task "$base_name" --mode "mcp" --exit-code "$exit_code" --input-file "$prompt_tmp" --output-file "$ui_out_tmp" >/dev/null 2>&1 || true
+      python3 "$HOME/.antigem_bridge/ui_activity_logger.py" finish --task "$base_name" --mode "mcp" --exit-code "$exit_code" --input-file "$prompt_tmp" --output-file "$ui_out_tmp" --project "$task_project" --workdir "$task_workdir" >/dev/null 2>&1 || true
       rm -f "$ui_out_tmp"
       ;;
     harness)
@@ -817,7 +829,7 @@ process_task() {
         fi
         ui_out_tmp="$(mktemp)"
         printf "%s" "$output" > "$ui_out_tmp"
-        python3 "$HOME/.antigem_bridge/ui_activity_logger.py" finish --task "$base_name" --mode "harness" --exit-code "$exit_code" --input-file "$prompt_tmp" --output-file "$ui_out_tmp" >/dev/null 2>&1 || true
+        python3 "$HOME/.antigem_bridge/ui_activity_logger.py" finish --task "$base_name" --mode "harness" --exit-code "$exit_code" --input-file "$prompt_tmp" --output-file "$ui_out_tmp" --project "$task_project" --workdir "$task_workdir" >/dev/null 2>&1 || true
         rm -f "$ui_out_tmp"
       fi
       ;;
@@ -1029,15 +1041,36 @@ if [[ "${ANTIGEM_WATCHER_SOURCE_ONLY:-0}" != "1" ]]; then
     rclone move "$REMOTE_NAME:$BRIDGE_ROOT/inbox" "$LOCAL_DIR/inbox" \
       --include "*.md" --include "*.txt" --quiet || true
 
+    INBOX_SEEN_FILE="$LOCAL_DIR/inbox_seen.tsv"
+    touch "$INBOX_SEEN_FILE"
+
     shopt -s nullglob
     for task_file in "$LOCAL_DIR/inbox"/*.md "$LOCAL_DIR/inbox"/*.txt; do
+      base_name="$(basename "$task_file")"
+      file_sha="$(sha256sum "$task_file" 2>/dev/null | awk '{print $1}')"
+      seen_key="${file_sha}|${base_name}"
+      if [[ -n "$file_sha" ]] && grep -Fqx "$seen_key" "$INBOX_SEEN_FILE" 2>/dev/null; then
+        echo "[AntiGem Bridge] Skipping duplicate stuck inbox file: $base_name (already processed; renaming to .done on Drive)"
+        rm -f "$task_file"
+        rclone moveto "$REMOTE_NAME:$BRIDGE_ROOT/inbox/$base_name" "$REMOTE_NAME:$BRIDGE_ROOT/inbox/${base_name%.*}.done" --quiet 2>/dev/null || true
+        continue
+      fi
+      if [[ -n "$file_sha" ]]; then
+        printf '%s\n' "$seen_key" >> "$INBOX_SEEN_FILE"
+        # Keep seen log bounded to last 500 entries
+        if [[ "$(wc -l < "$INBOX_SEEN_FILE" 2>/dev/null || echo 0)" -gt 500 ]]; then
+          tail -n 300 "$INBOX_SEEN_FILE" > "${INBOX_SEEN_FILE}.tmp" && mv "${INBOX_SEEN_FILE}.tmp" "$INBOX_SEEN_FILE"
+        fi
+      fi
+      # If rclone move failed to delete a cross-owner Drive file, rename it to .done immediately
+      rclone moveto "$REMOTE_NAME:$BRIDGE_ROOT/inbox/$base_name" "$REMOTE_NAME:$BRIDGE_ROOT/inbox/${base_name%.*}.done" --quiet 2>/dev/null || true
+
       prune_workers
       while [[ "${#worker_pids[@]}" -ge "$MAX_WORKERS" ]]; do
         sleep 1
         prune_workers
       done
 
-      base_name="$(basename "$task_file")"
       slot_dir="$(mktemp -d "$LOCAL_DIR/processing/slot_XXXXXX")"
       slot_file="$slot_dir/$base_name"
       mv "$task_file" "$slot_file"
