@@ -511,6 +511,11 @@ class BridgerBackend:
         self.bridge_dir = bridge_dir
         self.mcp_config_path = mcp_config_path
         self.projects_root = projects_root
+        env_defaults = parse_env_file(bridge_dir / ".env")
+        if rclone_remote == "gdrive" and env_defaults.get("RCLONE_REMOTE"):
+            rclone_remote = env_defaults["RCLONE_REMOTE"].strip()
+        if drive_bridge_dir == "AntiGem_Bridge" and "DRIVE_BRIDGE_DIR" in env_defaults:
+            drive_bridge_dir = env_defaults["DRIVE_BRIDGE_DIR"].strip()
         self.rclone_remote = rclone_remote
         self.drive_bridge_dir = drive_bridge_dir
         self.mcp = McpBridgeClient(mcp_config_path)

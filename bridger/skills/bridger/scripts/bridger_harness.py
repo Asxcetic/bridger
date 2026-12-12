@@ -645,7 +645,19 @@ def cmd_apply_bundle(args: argparse.Namespace) -> int:
     checkpoint_ref = create_checkpoint(exec_dir, label=f"bundle_{Path(args.task).stem}") if args.checkpoint else ""
     tmp_ref = f"refs/tmp/bridger_bundle_{os.getpid()}"
 
-    rc_fetch, out_fetch, err_fetch = run_git(["fetch", str(bundle_path), f"HEAD:{tmp_ref}"], exec_dir, timeout=60)
+    rc_lh, out_lh, _ = run_git(["bundle", "list-heads", str(bundle_path)], exec_dir, timeout=30)
+    bundle_ref = "HEAD"
+    if rc_lh == 0 and out_lh.strip():
+        refs = [line.split()[1] for line in out_lh.strip().splitlines() if len(line.split()) >= 2]
+        if "HEAD" in refs:
+            bundle_ref = "HEAD"
+        elif "refs/heads/main" in refs:
+            bundle_ref = "refs/heads/main"
+        elif refs:
+            branch_refs = [r for r in refs if r.startswith("refs/heads/")]
+            bundle_ref = branch_refs[0] if branch_refs else refs[0]
+
+    rc_fetch, out_fetch, err_fetch = run_git(["fetch", str(bundle_path), f"{bundle_ref}:{tmp_ref}"], exec_dir, timeout=60)
     if rc_fetch != 0:
         err_msg = err_fetch or out_fetch or "git fetch bundle failed"
         if bridger_board is not None:

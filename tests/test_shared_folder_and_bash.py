@@ -177,3 +177,102 @@ class TestSharedFolderAndBashFixes(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestAntiFragilityHardening(unittest.TestCase):
+    def test_watcher_heartbeat_writer_and_fingerprint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env_file = tmp_path / ".env"
+            env_file.write_text("RCLONE_REMOTE=gdrive,root_folder_id=HB123\nDRIVE_BRIDGE_DIR=\n", encoding="utf-8")
+            env = os.environ.copy()
+            env.pop("RCLONE_REMOTE", None)
+            env.pop("DRIVE_BRIDGE_DIR", None)
+            env["LOCAL_BRIDGE_DIR"] = str(tmp_path)
+            env["BRIDGE_ENV_FILE"] = str(env_file)
+            env["ANTIGEM_WATCHER_SOURCE_ONLY"] = "1"
+            cmd = (
+                f'source "{WATCHER_SH}"\n'
+                '_write_heartbeat 7 "test warning"\n'
+                'fp1="$(_file_fingerprint "$ENV_FILE")"\n'
+                'echo "POLL_INTERVAL=5" >> "$ENV_FILE"\n'
+                'fp2="$(_file_fingerprint "$ENV_FILE")"\n'
+                'printf "FP1=%s\\nFP2=%s\\n" "$fp1" "$fp2"\n'
+            )
+            proc = subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            hb = json.loads((tmp_path / "watcher_heartbeat.json").read_text(encoding="utf-8"))
+            self.assertEqual(hb["remote_root"], "gdrive,root_folder_id=HB123:")
+            self.assertEqual(hb["poll_cycle"], 7)
+            self.assertEqual(hb["last_rclone_error"], "test warning")
+            lines = dict(line.split("=", 1) for line in proc.stdout.strip().splitlines())
+            self.assertNotEqual(lines["FP1"], lines["FP2"])
+
+    def test_apply_bundle_handles_both_head_and_main_only_bundles(self):
+        harness_py = SCRIPTS_DIR / "bridger_harness.py"
+        for ref_spec in ("HEAD", "main"):
+            with self.subTest(ref_spec=ref_spec):
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    src_repo = tmp_path / "src"
+                    dst_repo = tmp_path / "dst"
+                    src_repo.mkdir()
+                    subprocess.run(["git", "init", "-b", "main"], cwd=src_repo, check=True, capture_output=True)
+                    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=src_repo, check=True)
+                    subprocess.run(["git", "config", "user.name", "Test"], cwd=src_repo, check=True)
+                    (src_repo / "a.txt").write_text("v1\n", encoding="utf-8")
+                    subprocess.run(["git", "add", "a.txt"], cwd=src_repo, check=True)
+                    subprocess.run(["git", "commit", "-m", "init"], cwd=src_repo, check=True, capture_output=True)
+                    base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=src_repo, text=True).strip()
+
+                    subprocess.run(["git", "clone", str(src_repo), str(dst_repo)], check=True, capture_output=True)
+                    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=dst_repo, check=True)
+                    subprocess.run(["git", "config", "user.name", "Test"], cwd=dst_repo, check=True)
+
+                    (src_repo / "a.txt").write_text(f"v2-{ref_spec}\n", encoding="utf-8")
+                    subprocess.run(["git", "add", "a.txt"], cwd=src_repo, check=True)
+                    subprocess.run(["git", "commit", "-m", f"update-{ref_spec}"], cwd=src_repo, check=True, capture_output=True)
+
+                    bundle_file = tmp_path / f"test_{ref_spec}.bundle"
+                    subprocess.run(
+                        ["git", "bundle", "create", str(bundle_file), f"{base_sha}..{ref_spec}"],
+                        cwd=src_repo,
+                        check=True,
+                        capture_output=True,
+                    )
+
+                    proc = subprocess.run(
+                        [
+                            sys.executable,
+                            str(harness_py),
+                            "apply-bundle",
+                            "--workdir",
+                            str(dst_repo),
+                            "--bundle",
+                            str(bundle_file),
+                            "--project",
+                            "testproj",
+                            "--task",
+                            f"task_{ref_spec}.md",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertEqual((dst_repo / "a.txt").read_text(encoding="utf-8").strip(), f"v2-{ref_spec}")
+
+    def test_ui_backend_reads_shared_folder_env_defaults(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            (tmp_path / ".env").write_text(
+                "RCLONE_REMOTE=gdrive,root_folder_id=UI_SHARED\nDRIVE_BRIDGE_DIR=\n",
+                encoding="utf-8",
+            )
+            backend = bridger_ui_server.BridgerBackend(
+                bridge_dir=tmp_path,
+                mcp_config_path=tmp_path / "mcp.json",
+                projects_root=tmp_path / "projects",
+            )
+            self.assertEqual(backend.rclone_remote, "gdrive,root_folder_id=UI_SHARED")
+            self.assertEqual(backend.drive_bridge_dir, "")

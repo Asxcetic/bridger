@@ -550,6 +550,10 @@ def run_doctor(
     home = home_dir or Path.home()
     env_path = bridge_dir / ".env"
     env = parse_env_file(env_path)
+    if remote == DEFAULT_REMOTE and env.get("RCLONE_REMOTE"):
+        remote = env["RCLONE_REMOTE"].strip()
+    if drive_dir == DEFAULT_DRIVE_DIR and "DRIVE_BRIDGE_DIR" in env:
+        drive_dir = env["DRIVE_BRIDGE_DIR"].strip()
     reply_mode = (env.get("REPLY_MODE") or "email").strip().lower()
     agent_bin = (env.get("AGENT_BIN") or "agy").strip().lower()
     email_format = (env.get("EMAIL_FORMAT") or "minimal").strip().lower()

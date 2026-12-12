@@ -1091,14 +1091,65 @@ archive_old_outbox() {
   rclone move "${BRIDGER_REMOTE_ROOT}outbox" "${BRIDGER_REMOTE_ROOT}outbox/archive/$archive_day"     --max-depth 1 --min-age "${cutoff_hours}h" --exclude "archive/**" --quiet 2>/dev/null || true
 }
 
+_file_fingerprint() {
+  local target="$1"
+  if [[ -f "$target" ]]; then
+    stat -c '%Y:%s' "$target" 2>/dev/null || stat -f '%m:%z' "$target" 2>/dev/null || echo "present"
+  else
+    echo "missing"
+  fi
+}
+
+_write_heartbeat() {
+  local cycle="$1"
+  local last_err="${2:-}"
+  local hb_file="$LOCAL_DIR/watcher_heartbeat.json"
+  local now_ep now_utc
+  now_ep="$(date +%s)"
+  now_utc="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+  python3 - "$hb_file" "$$" "$BRIDGER_REMOTE_ROOT" "$now_ep" "$now_utc" "$cycle" "$last_err" <<'PY' 2>/dev/null || true
+import json, os, sys
+hb_file, pid, remote_root, ep, utc, cycle, err = sys.argv[1:8]
+payload = {
+    "pid": int(pid),
+    "remote_root": remote_root,
+    "last_poll_epoch": int(ep),
+    "last_poll_utc": utc,
+    "poll_cycle": int(cycle),
+    "last_rclone_error": err[:400],
+}
+tmp = hb_file + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(payload, f)
+os.replace(tmp, hb_file)
+PY
+}
+
 if [[ "${ANTIGEM_WATCHER_SOURCE_ONLY:-0}" != "1" ]]; then
   ensure_ui_server
   sync_chats_from_drive
   echo "[AntiGem Bridge] Watching ${BRIDGER_REMOTE_ROOT}inbox every ${POLL_INTERVAL}s (agent: $AGENT_BIN, reply_mode: $REPLY_MODE, alert_on_error: $ALERT_ON_ERROR, max_workers: $MAX_WORKERS, chats_sync_every: $CHATS_SYNC_EVERY, show_in_ui: $SHOW_IN_UI, workspace: $WORKSPACE_DIR)"
 
+  _WATCHER_SELF_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
+  _START_SELF_FP="$(_file_fingerprint "$_WATCHER_SELF_PATH")"
+  _START_ENV_FP="$(_file_fingerprint "$ENV_FILE")"
+  _LAST_RCLONE_ERR=""
+  _LAST_RCLONE_ERR_LOG_EPOCH=0
+
   poll_cycle=0
   last_archive_epoch=0
   while true; do
+    prune_workers
+    # Auto hot-reload in-place when watcher script or .env changes and no workers are active
+    if [[ "${#worker_pids[@]}" -eq 0 ]]; then
+      _cur_self_fp="$(_file_fingerprint "$_WATCHER_SELF_PATH")"
+      _cur_env_fp="$(_file_fingerprint "$ENV_FILE")"
+      if [[ "$_cur_self_fp" != "$_START_SELF_FP" || "$_cur_env_fp" != "$_START_ENV_FP" ]]; then
+        echo "[AntiGem Bridge] Detected update to watcher script or .env; hot-reloading in place..."
+        exec "$_WATCHER_SELF_PATH" "$@"
+      fi
+    fi
+
     poll_cycle=$((poll_cycle + 1))
     if (( poll_cycle % CHATS_SYNC_EVERY == 0 )); then
       sync_chats_from_drive
@@ -1109,9 +1160,18 @@ if [[ "${ANTIGEM_WATCHER_SOURCE_ONLY:-0}" != "1" ]]; then
       last_archive_epoch="$now_epoch"
     fi
 
-    # Move new prompt files from Drive inbox/ to local inbox/
-    rclone move "${BRIDGER_REMOTE_ROOT}inbox" "$LOCAL_DIR/inbox" \
-      --include "*.md" --include "*.txt" --quiet || true
+    # Move new prompt files from Drive inbox/ to local inbox/ (capture errors instead of swallowing)
+    _rclone_err=""
+    if _rclone_err="$(rclone move "${BRIDGER_REMOTE_ROOT}inbox" "$LOCAL_DIR/inbox"       --include "*.md" --include "*.txt" 2>&1)"; then
+      _LAST_RCLONE_ERR=""
+    else
+      _LAST_RCLONE_ERR="${_rclone_err:-rclone move failed}"
+      if (( now_epoch - _LAST_RCLONE_ERR_LOG_EPOCH >= 60 )); then
+        echo "[AntiGem Bridge] Warning: rclone move ${BRIDGER_REMOTE_ROOT}inbox failed: ${_LAST_RCLONE_ERR}" >&2
+        _LAST_RCLONE_ERR_LOG_EPOCH="$now_epoch"
+      fi
+    fi
+    _write_heartbeat "$poll_cycle" "$_LAST_RCLONE_ERR"
 
     INBOX_SEEN_FILE="$LOCAL_DIR/inbox_seen.tsv"
     touch "$INBOX_SEEN_FILE"

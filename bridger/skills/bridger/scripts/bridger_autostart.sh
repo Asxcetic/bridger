@@ -12,9 +12,13 @@ set -euo pipefail
 LOCAL_DIR="${LOCAL_BRIDGE_DIR:-$HOME/.antigem_bridge}"
 ENV_FILE="${BRIDGE_ENV_FILE:-$LOCAL_DIR/.env}"
 VERBOSE=0
-if [[ "${1:-}" == "--verbose" || "${1:-}" == "-v" ]]; then
-  VERBOSE=1
-fi
+FORCE_RESTART=0
+for _arg in "$@"; do
+  case "$_arg" in
+    --verbose|-v) VERBOSE=1 ;;
+    --restart|-r) FORCE_RESTART=1 ;;
+  esac
+done
 
 _log() {
   if [[ "$VERBOSE" -eq 1 ]]; then
@@ -72,9 +76,29 @@ if [[ ! -f "$WATCHER" ]]; then
   exit 0
 fi
 
-# Fast-path check before acquiring lock: if both tmux session and UI port are alive, exit immediately (<30ms)
+# Fast-path check before acquiring lock: verify tmux session AND live watcher process + fresh heartbeat
+_watcher_heartbeat_fresh() {
+  local hb="$LOCAL_DIR/watcher_heartbeat.json"
+  [[ -f "$hb" ]] || return 0
+  python3 - "$hb" <<'PY' >/dev/null 2>&1
+import json, sys, time
+try:
+    data = json.load(open(sys.argv[1], encoding="utf-8"))
+    ep = int(data.get("last_poll_epoch") or 0)
+    # Allow up to 180s before treating heartbeat as stale
+    sys.exit(0 if (time.time() - ep) <= 180 else 1)
+except Exception:
+    sys.exit(0)
+PY
+}
+
 _watcher_alive() {
-  command -v tmux >/dev/null 2>&1 && tmux has-session -t antigem-bridge 2>/dev/null
+  command -v tmux >/dev/null 2>&1 && tmux has-session -t antigem-bridge 2>/dev/null || return 1
+  if command -v pgrep >/dev/null 2>&1; then
+    pgrep -f "antigem_watcher\.sh" >/dev/null 2>&1 || return 1
+  fi
+  _watcher_heartbeat_fresh || return 1
+  return 0
 }
 
 _ui_alive() {
@@ -85,7 +109,7 @@ _ui_alive() {
   fi
 }
 
-if _watcher_alive && _ui_alive; then
+if [[ "$FORCE_RESTART" -eq 0 ]] && _watcher_alive && _ui_alive; then
   _log "Already running (tmux antigem-bridge + UI port $UI_PORT)."
   exit 0
 fi
@@ -101,7 +125,8 @@ _resolve_rclone_remote() {
   local env_file="$LOCAL_DIR/.env"
   if [[ -f "$env_file" ]]; then
     local val=""
-    val="$(grep -E '^[[:space:]]*(export[[:space:]]+)?RCLONE_REMOTE=' "$env_file" | tail -n 1 | sed -E 's/^[[:space:]]*(export[[:space:]]+)?RCLONE_REMOTE=//' | tr -d '' | sed -E 's/^[[:space:]]+|[[:space:]]+$//g; s/^"(.*)"$/\1/; s/^'"'"'(.*)'"'"'$/\1/')"
+    val="$(grep -E '^[[:space:]]*(export[[:space:]]+)?RCLONE_REMOTE=' "$env_file" | tail -n 1 | sed -E 's/^[[:space:]]*(export[[:space:]]+)?RCLONE_REMOTE=//' | tr -d '
+' | sed -E 's/^[[:space:]]+|[[:space:]]+$//g; s/^"(.*)"$/\1/; s/^'"'"'(.*)'"'"'$/\1/')"
     if [[ -n "$val" ]]; then
       printf '%s' "$val"
       return 0
@@ -138,19 +163,20 @@ PY
 }
 
 _start_services() {
-  # Only start watcher if rclone remote gdrive: has a valid OAuth token (avoid error loops on partial/brand-new installs)
-  if ! _watcher_alive; then
+  # Only start watcher if rclone remote has a valid OAuth token (avoid error loops on partial/brand-new installs)
+  if [[ "$FORCE_RESTART" -eq 1 ]] || ! _watcher_alive; then
     if command -v tmux >/dev/null 2>&1 && command -v rclone >/dev/null 2>&1; then
       if _rclone_remote_ready; then
+        tmux kill-session -t antigem-bridge 2>/dev/null || true
         tmux new-session -d -s antigem-bridge "WORKSPACE_DIR=\"$HOME\" LOCAL_BRIDGE_DIR=\"$LOCAL_DIR\" \"$WATCHER\"" </dev/null >/dev/null 2>&1 || true
         _log "Started tmux session 'antigem-bridge'."
       else
-        _log "rclone remote '${RCLONE_REMOTE:-gdrive}:' missing or has empty OAuth token; skipping watcher start (visit http://127.0.0.1:$UI_PORT/setup)."
+        _log "rclone remote '$(_resolve_rclone_remote):' missing or has empty OAuth token; skipping watcher start (visit http://127.0.0.1:$UI_PORT/setup)."
       fi
     fi
   fi
 
-  if ! _ui_alive && [[ -f "$UI_SERVER" ]] && command -v python3 >/dev/null 2>&1; then
+  if ([[ "$FORCE_RESTART" -eq 1 ]] || ! _ui_alive) && [[ -f "$UI_SERVER" ]] && command -v python3 >/dev/null 2>&1; then
     if command -v tmux >/dev/null 2>&1; then
       tmux kill-session -t bridger-ui 2>/dev/null || true
       tmux new-session -d -s bridger-ui "LOCAL_BRIDGE_DIR=\"$LOCAL_DIR\" python3 \"$UI_SERVER\" --port \"$UI_PORT\" >>\"$LOCAL_DIR/ui_server.log\" 2>&1" </dev/null >/dev/null 2>&1 || true
