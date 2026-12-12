@@ -93,11 +93,30 @@ fi
 mkdir -p "$LOCAL_DIR"
 LOCK_FILE="$LOCAL_DIR/autostart.lock"
 
+_resolve_rclone_remote() {
+  if [[ -n "${RCLONE_REMOTE:-}" ]]; then
+    printf '%s' "$RCLONE_REMOTE"
+    return 0
+  fi
+  local env_file="$LOCAL_DIR/.env"
+  if [[ -f "$env_file" ]]; then
+    local val=""
+    val="$(grep -E '^[[:space:]]*(export[[:space:]]+)?RCLONE_REMOTE=' "$env_file" | tail -n 1 | sed -E 's/^[[:space:]]*(export[[:space:]]+)?RCLONE_REMOTE=//' | tr -d '' | sed -E 's/^[[:space:]]+|[[:space:]]+$//g; s/^"(.*)"$/\1/; s/^'"'"'(.*)'"'"'$/\1/')"
+    if [[ -n "$val" ]]; then
+      printf '%s' "$val"
+      return 0
+    fi
+  fi
+  printf 'gdrive'
+}
+
 _rclone_remote_ready() {
-  local remote="${RCLONE_REMOTE:-gdrive}"
-  rclone listremotes 2>/dev/null | grep -q "^${remote}:" || return 1
+  local remote
+  remote="$(_resolve_rclone_remote)"
+  local base_remote="${remote%%,*}"
+  rclone listremotes 2>/dev/null | grep -q "^${base_remote}:" || return 1
   if command -v python3 >/dev/null 2>&1; then
-    python3 - "$remote" <<'PY' >/dev/null 2>&1
+    python3 - "$base_remote" <<'PY' >/dev/null 2>&1
 import json, subprocess, sys
 remote = sys.argv[1]
 try:
@@ -115,7 +134,7 @@ except Exception:
 PY
     return $?
   fi
-  rclone config show "$remote" 2>/dev/null | grep -q '"refresh_token"\|"access_token"'
+  rclone config show "$base_remote" 2>/dev/null | grep -q '"refresh_token"\|"access_token"'
 }
 
 _start_services() {

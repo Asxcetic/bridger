@@ -418,10 +418,12 @@ def sync_context_to_drive(
     slug = re.sub(r"[^a-zA-Z0-9_-]+", "_", (project_name or project_dir.name).strip()).strip("_") or "default"
     bridger_dir = project_dir / ".bridger"
     ok = True
+    clean_root = (bridge_root or "").strip().strip("/")
+    prefix = f"{remote_name}:{clean_root}/" if clean_root else f"{remote_name}:"
     for fname in ("repo_map.md", "state.json"):
         local_f = bridger_dir / fname
         if local_f.is_file():
-            dest = f"{remote_name}:{bridge_root}/context/{slug}/{fname}"
+            dest = f"{prefix}context/{slug}/{fname}"
             rc, _ = run_cmd([rclone_bin, "copyto", str(local_f), dest, "--quiet"], project_dir, timeout=25)
             if rc != 0:
                 ok = False

@@ -68,3 +68,14 @@ Wait ~15–20 seconds, read `task_001_bridger_smoke_test_result.md` from `AntiGe
 - **Fastest Experience:** During first-time setup, **heavily recommend Email Integration (`REPLY_MODE=email` or `both` + `EMAIL_FORMAT=minimal`)** — the email carries only the smallest 1-line wake-up ping (`exit=`, `task=`, `outbox=`, `board=`, `receipt=`) and when woken you check the relevant Drive workspace/outbox directly. Keep the Drive timer trick as a zero-setup fallback.
 - **Mandatory Recipient Email (`# TO_EMAIL:` + `notify_email`):** Whenever Gmail reply mode (`# REPLY: email`/`both` or `# NOTIFY: email`) is used, **always pre-tell AntiGem the exact Gmail address to send to** via `# TO_EMAIL: <active_gmail>` in the task header AND `"notify_email": "<active_gmail>"` in `AntiGem_Bridge/chats/<slug>.json`, because `~/.antigem_bridge/.env` may contain multiple Gmail accounts and App Passwords (`GMAIL_ADDRESS_<N>` / `GMAIL_ACCOUNTS`).
 - **AntiGem Token Conservation:** Prefer Cloud VM + 1-shot `# BUNDLE:` and zero-token modes for deterministic work; keep AntiGem's MCP config in `lean` profile (`bridger_mcp_profile.py set lean`) when heavy extensions aren't needed.
+
+## Cross-Account Shared `AntiGem_Bridge` Folder (`root_folder_id`)
+When your local `rclone` remote is signed into **Account A** while your cloud AI writes to a shared `AntiGem_Bridge` folder owned by **Account B**, pin the shared folder ID directly in `~/.antigem_bridge/.env` (see `.env.example`):
+
+```env
+RCLONE_REMOTE=gdrive,root_folder_id=<SHARED_FOLDER_ID>
+DRIVE_BRIDGE_DIR=
+```
+
+- Leaving `DRIVE_BRIDGE_DIR=` explicitly empty resolves Drive paths to `gdrive,root_folder_id=<SHARED_FOLDER_ID>:inbox/` (without an extra `AntiGem_Bridge/` segment or double slash).
+- `antigem_watcher.sh` automatically exports `BRIDGER_REMOTE_ROOT` (and alias `BRIDGER_REMOTE_PREFIX`) to every `# MODE: bash` and `# MODE: harness` task so scripts can upload files cleanly with `rclone copyto file "${BRIDGER_REMOTE_ROOT}bundles/file"`.

@@ -142,10 +142,12 @@ def sync_workspace_to_drive(
     rclone_bin = shutil.which("rclone")
     if not rclone_bin:
         return False
+    clean_root = (bridge_root or "").strip().strip("/")
+    prefix = f"{remote_name}:{clean_root}/" if clean_root else f"{remote_name}:"
     ok = True
     board_local = bridger_dir / "BOARD.json"
     if board_local.is_file():
-        dest = f"{remote_name}:{bridge_root}/workspaces/{project_slug}/BOARD.json"
+        dest = f"{prefix}workspaces/{project_slug}/BOARD.json"
         try:
             proc = subprocess.run(
                 [rclone_bin, "copyto", str(board_local), dest, "--quiet"],
@@ -161,7 +163,7 @@ def sync_workspace_to_drive(
     if receipt_rel:
         receipt_local = bridger_dir / receipt_rel
         if receipt_local.is_file():
-            dest_r = f"{remote_name}:{bridge_root}/workspaces/{project_slug}/{receipt_rel}"
+            dest_r = f"{prefix}workspaces/{project_slug}/{receipt_rel}"
             try:
                 proc = subprocess.run(
                     [rclone_bin, "copyto", str(receipt_local), dest_r, "--quiet"],

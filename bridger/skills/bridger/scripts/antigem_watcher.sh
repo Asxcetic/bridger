@@ -13,10 +13,13 @@ ENV_FILE="${BRIDGE_ENV_FILE:-$LOCAL_DIR/.env}"
 if [[ -z "${TMPDIR:-}" ]]; then
   if [[ -d "/data/user/0/ai.antigem/files/usr/tmp" ]]; then
     export TMPDIR="/data/user/0/ai.antigem/files/usr/tmp"
-  elif [[ -d "$HOME/.antigem_bridge/tmp" ]] || mkdir -p "$LOCAL_DIR/tmp" 2>/dev/null; then
+  elif [[ -d "$LOCAL_DIR/tmp" ]] || mkdir -p "$LOCAL_DIR/tmp" 2>/dev/null; then
     export TMPDIR="$LOCAL_DIR/tmp"
   fi
 fi
+
+_DRIVE_BRIDGE_DIR_ENV_SET=0
+[[ "${DRIVE_BRIDGE_DIR+x}" == "x" ]] && _DRIVE_BRIDGE_DIR_ENV_SET=1
 
 _load_env_defaults() {
   local env_path="$1"
@@ -39,6 +42,8 @@ _load_env_defaults() {
       fi
     fi
     case "$key" in
+      RCLONE_REMOTE)    if [[ -z "${RCLONE_REMOTE:-}" ]]; then RCLONE_REMOTE="$val"; fi ;;
+      DRIVE_BRIDGE_DIR) if [[ "$_DRIVE_BRIDGE_DIR_ENV_SET" -eq 0 ]]; then DRIVE_BRIDGE_DIR="$val"; _DRIVE_BRIDGE_DIR_ENV_SET=1; fi ;;
       REPLY_MODE)    if [[ -z "${REPLY_MODE:-}" ]]; then REPLY_MODE="${val,,}"; fi ;;
       AGENT_BIN)     if [[ -z "${AGENT_BIN:-}" ]]; then AGENT_BIN="${val,,}"; fi ;;
       POLL_INTERVAL)    if [[ -z "${POLL_INTERVAL:-}" ]]; then POLL_INTERVAL="$val"; fi ;;
@@ -58,7 +63,18 @@ _load_env_defaults() {
 _load_env_defaults "$ENV_FILE"
 
 REMOTE_NAME="${RCLONE_REMOTE:-gdrive}"
-BRIDGE_ROOT="${DRIVE_BRIDGE_DIR:-AntiGem_Bridge}"
+BRIDGE_ROOT="${DRIVE_BRIDGE_DIR-AntiGem_Bridge}"
+_bridge_root_clean="${BRIDGE_ROOT#/}"
+_bridge_root_clean="${_bridge_root_clean%/}"
+if [[ -n "$_bridge_root_clean" ]]; then
+  BRIDGER_REMOTE_ROOT="${REMOTE_NAME}:${_bridge_root_clean}/"
+else
+  BRIDGER_REMOTE_ROOT="${REMOTE_NAME}:"
+fi
+export RCLONE_REMOTE="$REMOTE_NAME"
+export DRIVE_BRIDGE_DIR="$BRIDGE_ROOT"
+export BRIDGER_REMOTE_ROOT
+export BRIDGER_REMOTE_PREFIX="$BRIDGER_REMOTE_ROOT"
 POLL_INTERVAL="${POLL_INTERVAL:-10}"
 WORKSPACE_DIR="${WORKSPACE_DIR:-$HOME}"
 
@@ -388,13 +404,54 @@ PY
     return 1
   fi
 
+  if [[ ! -d "$task_workdir" ]]; then
+    rm -f "$unwrapped_tmp"
+    echo "[AntiGem Bridge] ERROR: Bash workdir does not exist: $task_workdir" >&2
+    return 1
+  fi
+
+  local syntax_err=""
+  if ! syntax_err="$(bash -n "$unwrapped_tmp" 2>&1)"; then
+    rm -f "$unwrapped_tmp"
+    echo "[AntiGem Bridge] ERROR: Bash syntax error:" >&2
+    printf '%s\n' "$syntax_err" >&2
+    return 2
+  fi
+
   local rc=0
   (
-    cd "$task_workdir"
+    cd "$task_workdir" || exit $?
     bash -euo pipefail "$unwrapped_tmp"
-  ) || rc=$?
+  ) 2>&1 || rc=$?
   rm -f "$unwrapped_tmp"
   return "$rc"
+}
+
+_ensure_nonzero_output() {
+  local rc="$1"
+  local current_out="$2"
+  local base_name="$3"
+  local task_mode="$4"
+  local task_workdir="$5"
+  if [[ "$rc" -ne 0 && -z "${current_out//[[:space:]]/}" ]]; then
+    local diag_log=""
+    local log_candidate=""
+    local log_name=""
+    for log_candidate in "$LOCAL_DIR/watcher.log" "$LOCAL_DIR/antigem_watcher.log"; do
+      if [[ -f "$log_candidate" ]]; then
+        diag_log="$(tail -n 30 "$log_candidate" 2>/dev/null || true)"
+        log_name="$(basename "$log_candidate")"
+        break
+      fi
+    done
+    printf '[AntiGem Bridge] Diagnostic: Task %s (mode: %s, workdir: %s) exited with code %s and produced no stdout/stderr.\n'       "$base_name" "$task_mode" "$task_workdir" "$rc"
+    printf 'Likely cause: a silent non-zero command (e.g. grep/test under set -euo pipefail) or an early shell setup error.\n'
+    if [[ -n "$diag_log" ]]; then
+      printf '\n--- Tail of %s ---\n%s\n' "$log_name" "$diag_log"
+    fi
+  else
+    printf '%s' "$current_out"
+  fi
 }
 
 run_mcp() {
@@ -525,9 +582,9 @@ notify_task_email() {
       preview="$(printf '%s\n' "$output" | head -n 25)"
       {
         echo "Task: $base_name"
-        echo "Outbox: $REMOTE_NAME:$BRIDGE_ROOT/outbox/$outbox_file"
-        echo "Board: $REMOTE_NAME:$BRIDGE_ROOT/workspaces/$proj_slug/BOARD.json"
-        echo "Receipt: $REMOTE_NAME:$BRIDGE_ROOT/workspaces/$proj_slug/runs/$task_stem.json"
+        echo "Outbox: ${BRIDGER_REMOTE_ROOT}outbox/$outbox_file"
+        echo "Board: ${BRIDGER_REMOTE_ROOT}workspaces/$proj_slug/BOARD.json"
+        echo "Receipt: ${BRIDGER_REMOTE_ROOT}workspaces/$proj_slug/runs/$task_stem.json"
         echo "Mode: $task_mode"
         echo "Workspace: $task_project"
         echo "Agent: $task_agent"
@@ -566,7 +623,7 @@ notify_task_email() {
   local batch_decision="HOLD:0"
   exec 200>"$lock_file"
   flock -x 200
-  batch_decision="$(python3 - "$items_dir" "$notified_marker" "$summary_tmp" "$batch_id" "$batch_total" "$base_name" "$outbox_file" "$exit_code" "$task_project" "$task_hop" "$stamp" "$REMOTE_NAME:$BRIDGE_ROOT/outbox" "$task_mode" "$task_chat" "$task_to_email" <<'PY'
+  batch_decision="$(python3 - "$items_dir" "$notified_marker" "$summary_tmp" "$batch_id" "$batch_total" "$base_name" "$outbox_file" "$exit_code" "$task_project" "$task_hop" "$stamp" "${BRIDGER_REMOTE_ROOT}outbox" "$task_mode" "$task_chat" "$task_to_email" <<'PY'
 import glob
 import json
 import os
@@ -742,7 +799,7 @@ process_task() {
   echo "[$stamp] Picked up task: $base_name (mode: $task_mode, agent: $display_agent, project: ${TASK_PROJECT:-$DEFAULT_BRIDGE_PROJECT}, notify: $task_notify, chat: ${task_chat:-none}, hop: ${task_hop:-none}, batch: ${task_batch_id:-none}, slot: $(basename "$slot_dir"))"
 
   # Mark as running on Drive
-  rclone copyto "$slot_file" "$REMOTE_NAME:$BRIDGE_ROOT/running/$base_name" --quiet || true
+  rclone copyto "$slot_file" "${BRIDGER_REMOTE_ROOT}running/$base_name" --quiet || true
 
   set +e
   case "$task_mode" in
@@ -762,6 +819,7 @@ process_task() {
         python3 "$HOME/.antigem_bridge/ui_activity_logger.py" start --task "$base_name" --mode "bash" >/dev/null 2>&1 || true
         output="$(run_bash "$prompt_tmp" "$task_workdir" 2>&1)"
         exit_code=$?
+        output="$(_ensure_nonzero_output "$exit_code" "$output" "$base_name" "bash" "$task_workdir")"
         ui_out_tmp="$(mktemp)"
         printf "%s" "$output" > "$ui_out_tmp"
         python3 "$HOME/.antigem_bridge/ui_activity_logger.py" finish --task "$base_name" --mode "bash" --exit-code "$exit_code" --input-file "$prompt_tmp" --output-file "$ui_out_tmp" --project "$task_project" --workdir "$task_workdir" >/dev/null 2>&1 || true
@@ -814,14 +872,14 @@ process_task() {
           [[ "$bundle_rel" == */* ]] || bundle_rel="bundles/$bundle_rel"
           local bundle_tmp
           bundle_tmp="$(mktemp "${TMPDIR:-/data/user/0/ai.antigem/files/usr/tmp}/bridger_bundle_XXXXXX.bundle")"
-          if rclone copyto "$REMOTE_NAME:$BRIDGE_ROOT/$bundle_rel" "$bundle_tmp" --quiet 2>&1; then
+          if rclone copyto "${BRIDGER_REMOTE_ROOT}$bundle_rel" "$bundle_tmp" --quiet 2>&1; then
             local ab_args=(apply-bundle --workdir "$task_workdir" --bundle "$bundle_tmp" --project "$task_project" --task "$base_name" --checkpoint "$task_checkpoint" --sync-drive)
             [[ -n "$task_verify" ]] && ab_args+=(--verify "$task_verify")
             [[ -n "$task_worktree" ]] && ab_args+=(--worktree "$task_worktree")
             output="$(python3 "$BRIDGER_HARNESS" "${ab_args[@]}" 2>&1)"
             exit_code=$?
           else
-            output="[AntiGem Bridge] ERROR: Could not download bundle $REMOTE_NAME:$BRIDGE_ROOT/$bundle_rel"
+            output="[AntiGem Bridge] ERROR: Could not download bundle ${BRIDGER_REMOTE_ROOT}$bundle_rel"
             exit_code=1
           fi
           rm -f "$bundle_tmp"
@@ -890,6 +948,7 @@ process_task() {
   esac
   set -e
   rm -f "$prompt_tmp"
+  output="$(_ensure_nonzero_output "$exit_code" "$output" "$base_name" "$task_mode" "$task_workdir")"
 
   {
     echo "# Result: $base_name"
@@ -923,13 +982,13 @@ process_task() {
     python3 "$BRIDGER_BOARD" update       --workdir "$task_workdir"       --project "$task_project"       --task "$base_name"       --exit-code "$exit_code"       --verify-passed "$( [[ "$exit_code" -eq 0 ]] && echo 1 || echo 0 )"       --error-1line "${err_1l:0:200}"       --mode "$task_mode"       --agent "$display_agent"       --sync-drive >/dev/null 2>&1 || true
   fi
 
-  rclone deletefile "$REMOTE_NAME:$BRIDGE_ROOT/running/$base_name" --quiet || true
+  rclone deletefile "${BRIDGER_REMOTE_ROOT}running/$base_name" --quiet || true
   mv "$slot_file" "$LOCAL_DIR/done/$base_name"
   rmdir "$slot_dir" 2>/dev/null || true
 
   case "$task_reply" in
     drive)
-      rclone copyto "$out_file" "$REMOTE_NAME:$BRIDGE_ROOT/outbox/$outbox_basename" --quiet || true
+      rclone copyto "$out_file" "${BRIDGER_REMOTE_ROOT}outbox/$outbox_basename" --quiet || true
       if [[ "$exit_code" -ne 0 && "$ALERT_ON_ERROR" == "1" ]]; then
         notify_task_email           "$base_name"           "$outbox_basename"           "$task_project"           "$display_agent"           "$exit_code"           "$task_hop"           "$task_batch_id"           "$task_batch_total"           "$output"           "$stamp"           "$task_mode"           "$task_chat"           "AntiGem-Alert"           "$task_to_email" || true
       fi
@@ -951,11 +1010,11 @@ process_task() {
         "" \
         "$task_to_email"; then
         echo "[AntiGem Bridge] Warning: email reply failed for $base_name; falling back to Drive outbox/" >&2
-        rclone copyto "$out_file" "$REMOTE_NAME:$BRIDGE_ROOT/outbox/$outbox_basename" --quiet || true
+        rclone copyto "$out_file" "${BRIDGER_REMOTE_ROOT}outbox/$outbox_basename" --quiet || true
       fi
       ;;
     both|*)
-      rclone copyto "$out_file" "$REMOTE_NAME:$BRIDGE_ROOT/outbox/$outbox_basename" --quiet || true
+      rclone copyto "$out_file" "${BRIDGER_REMOTE_ROOT}outbox/$outbox_basename" --quiet || true
       notify_task_email \
         "$base_name" \
         "$outbox_basename" \
@@ -1005,7 +1064,7 @@ ensure_ui_server() {
 
 sync_chats_from_drive() {
   mkdir -p "$LOCAL_DIR/chats"
-  rclone sync "$REMOTE_NAME:$BRIDGE_ROOT/chats" "$LOCAL_DIR/chats" \
+  rclone sync "${BRIDGER_REMOTE_ROOT}chats" "$LOCAL_DIR/chats" \
     --include "*.json" --quiet 2>/dev/null || true
 }
 
@@ -1029,13 +1088,13 @@ archive_old_outbox() {
     fi
   fi
 
-  rclone move "$REMOTE_NAME:$BRIDGE_ROOT/outbox" "$REMOTE_NAME:$BRIDGE_ROOT/outbox/archive/$archive_day"     --max-depth 1 --min-age "${cutoff_hours}h" --exclude "archive/**" --quiet 2>/dev/null || true
+  rclone move "${BRIDGER_REMOTE_ROOT}outbox" "${BRIDGER_REMOTE_ROOT}outbox/archive/$archive_day"     --max-depth 1 --min-age "${cutoff_hours}h" --exclude "archive/**" --quiet 2>/dev/null || true
 }
 
 if [[ "${ANTIGEM_WATCHER_SOURCE_ONLY:-0}" != "1" ]]; then
   ensure_ui_server
   sync_chats_from_drive
-  echo "[AntiGem Bridge] Watching $REMOTE_NAME:$BRIDGE_ROOT/inbox every ${POLL_INTERVAL}s (agent: $AGENT_BIN, reply_mode: $REPLY_MODE, alert_on_error: $ALERT_ON_ERROR, max_workers: $MAX_WORKERS, chats_sync_every: $CHATS_SYNC_EVERY, show_in_ui: $SHOW_IN_UI, workspace: $WORKSPACE_DIR)"
+  echo "[AntiGem Bridge] Watching ${BRIDGER_REMOTE_ROOT}inbox every ${POLL_INTERVAL}s (agent: $AGENT_BIN, reply_mode: $REPLY_MODE, alert_on_error: $ALERT_ON_ERROR, max_workers: $MAX_WORKERS, chats_sync_every: $CHATS_SYNC_EVERY, show_in_ui: $SHOW_IN_UI, workspace: $WORKSPACE_DIR)"
 
   poll_cycle=0
   last_archive_epoch=0
@@ -1051,7 +1110,7 @@ if [[ "${ANTIGEM_WATCHER_SOURCE_ONLY:-0}" != "1" ]]; then
     fi
 
     # Move new prompt files from Drive inbox/ to local inbox/
-    rclone move "$REMOTE_NAME:$BRIDGE_ROOT/inbox" "$LOCAL_DIR/inbox" \
+    rclone move "${BRIDGER_REMOTE_ROOT}inbox" "$LOCAL_DIR/inbox" \
       --include "*.md" --include "*.txt" --quiet || true
 
     INBOX_SEEN_FILE="$LOCAL_DIR/inbox_seen.tsv"
@@ -1065,7 +1124,7 @@ if [[ "${ANTIGEM_WATCHER_SOURCE_ONLY:-0}" != "1" ]]; then
       if [[ -n "$file_sha" ]] && grep -Fqx "$seen_key" "$INBOX_SEEN_FILE" 2>/dev/null; then
         echo "[AntiGem Bridge] Skipping duplicate stuck inbox file: $base_name (already processed; renaming to .done on Drive)"
         rm -f "$task_file"
-        rclone moveto "$REMOTE_NAME:$BRIDGE_ROOT/inbox/$base_name" "$REMOTE_NAME:$BRIDGE_ROOT/inbox/${base_name%.*}.done" --quiet 2>/dev/null || true
+        rclone moveto "${BRIDGER_REMOTE_ROOT}inbox/$base_name" "${BRIDGER_REMOTE_ROOT}inbox/${base_name%.*}.done" --quiet 2>/dev/null || true
         continue
       fi
       if [[ -n "$file_sha" ]]; then
@@ -1076,7 +1135,7 @@ if [[ "${ANTIGEM_WATCHER_SOURCE_ONLY:-0}" != "1" ]]; then
         fi
       fi
       # If rclone move failed to delete a cross-owner Drive file, rename it to .done immediately
-      rclone moveto "$REMOTE_NAME:$BRIDGE_ROOT/inbox/$base_name" "$REMOTE_NAME:$BRIDGE_ROOT/inbox/${base_name%.*}.done" --quiet 2>/dev/null || true
+      rclone moveto "${BRIDGER_REMOTE_ROOT}inbox/$base_name" "${BRIDGER_REMOTE_ROOT}inbox/${base_name%.*}.done" --quiet 2>/dev/null || true
 
       prune_workers
       while [[ "${#worker_pids[@]}" -ge "$MAX_WORKERS" ]]; do

@@ -1163,7 +1163,9 @@ class BridgerBackend:
                 overall_ok = False
                 details.append("Drive: rclone missing")
             else:
-                remote_dest = f"{self.rclone_remote}:{self.drive_bridge_dir}/outbox/{fname}"
+                clean_dir = (self.drive_bridge_dir or "").strip().strip("/")
+                remote_prefix = f"{self.rclone_remote}:{clean_dir}/" if clean_dir else f"{self.rclone_remote}:"
+                remote_dest = f"{remote_prefix}outbox/{fname}"
                 try:
                     proc = subprocess.run(
                         [rclone_bin, "copyto", str(local_file), remote_dest, "--quiet"],
@@ -2758,7 +2760,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--mcp-config", default=os.environ.get("ANTIGEM_MCP_CONFIG") or DEFAULT_MCP_CONFIG)
     parser.add_argument("--projects-root", default=os.environ.get("ANTIGEM_PROJECTS_ROOT") or DEFAULT_PROJECTS_ROOT)
     parser.add_argument("--remote", default=os.environ.get("RCLONE_REMOTE") or "gdrive")
-    parser.add_argument("--drive-dir", default=os.environ.get("DRIVE_BRIDGE_DIR") or "AntiGem_Bridge")
+    parser.add_argument("--drive-dir", default=os.environ.get("DRIVE_BRIDGE_DIR", "AntiGem_Bridge"))
     return parser.parse_args(argv)
 
 

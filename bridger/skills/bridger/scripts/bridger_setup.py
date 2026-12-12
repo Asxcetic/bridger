@@ -164,6 +164,17 @@ def extract_oauth_client_from_json(raw_json: str) -> tuple[str, str]:
     return client_id, client_secret
 
 
+def base_remote_name(remote: str = DEFAULT_REMOTE) -> str:
+    """Return the configured rclone section name without inline ',flag=val' options."""
+    return (remote or DEFAULT_REMOTE).split(",", 1)[0].strip() or DEFAULT_REMOTE
+
+
+def format_remote_prefix(remote: str = DEFAULT_REMOTE, drive_dir: str = DEFAULT_DRIVE_DIR) -> str:
+    """Build an rclone prefix with no stray leading or double slash when drive_dir is empty."""
+    clean_dir = (drive_dir or "").strip().strip("/")
+    return f"{remote}:{clean_dir}/" if clean_dir else f"{remote}:"
+
+
 def inspect_rclone_remote(remote: str = DEFAULT_REMOTE, rclone_bin: str | None = None) -> dict:
     """Inspect rclone remote state without failing on incomplete tokens."""
     rclone_exe = rclone_bin or shutil.which("rclone")
@@ -213,7 +224,7 @@ def inspect_rclone_remote(remote: str = DEFAULT_REMOTE, rclone_bin: str | None =
             "detail": f"Invalid rclone config dump JSON: {exc}",
         }
 
-    section = cfg.get(remote)
+    section = cfg.get(base_remote_name(remote))
     if not isinstance(section, dict):
         return {
             "state": "not_configured",
@@ -270,8 +281,10 @@ def check_drive_live(
     if not rclone_exe:
         return {"ok": False, "folders": [], "missing": list(DRIVE_SUBFOLDERS), "detail": "rclone missing"}
     try:
+        clean_dir = (drive_dir or "").strip().strip("/")
+        target = f"{remote}:{clean_dir}" if clean_dir else f"{remote}:"
         proc = subprocess.run(
-            [rclone_exe, "lsd", f"{remote}:{drive_dir}"],
+            [rclone_exe, "lsd", target],
             capture_output=True,
             text=True,
             timeout=20,
@@ -304,9 +317,10 @@ def ensure_drive_folders(
     if not rclone_exe:
         return {"ok": False, "error": "rclone is not installed."}
 
+    prefix = format_remote_prefix(remote, drive_dir)
     for sub in DRIVE_SUBFOLDERS:
         proc = subprocess.run(
-            [rclone_exe, "mkdir", f"{remote}:{drive_dir}/{sub}"],
+            [rclone_exe, "mkdir", f"{prefix}{sub}"],
             capture_output=True,
             text=True,
             timeout=25,
@@ -322,7 +336,7 @@ def ensure_drive_folders(
         setup_cloud = root / "SETUP_CLOUD.md"
         if cloud_skills.is_dir():
             p1 = subprocess.run(
-                [rclone_exe, "copy", str(cloud_skills), f"{remote}:{drive_dir}/bridger-setup/cloud-skills", "--quiet"],
+                [rclone_exe, "copy", str(cloud_skills), f"{prefix}bridger-setup/cloud-skills", "--quiet"],
                 capture_output=True,
                 text=True,
                 timeout=45,
@@ -331,7 +345,7 @@ def ensure_drive_folders(
                 mirrored.append("cloud-skills/")
         if setup_cloud.is_file():
             p2 = subprocess.run(
-                [rclone_exe, "copyto", str(setup_cloud), f"{remote}:{drive_dir}/bridger-setup/SETUP_CLOUD.md", "--quiet"],
+                [rclone_exe, "copyto", str(setup_cloud), f"{prefix}bridger-setup/SETUP_CLOUD.md", "--quiet"],
                 capture_output=True,
                 text=True,
                 timeout=30,
