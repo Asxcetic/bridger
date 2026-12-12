@@ -343,3 +343,78 @@ class TestAntiFragilityHardening(unittest.TestCase):
                         os.kill(pid, 15)
                     except OSError:
                         pass
+
+    def test_autostart_does_not_leak_flock_fd_to_background_watcher(self):
+        import time
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            fake_bin = tmp_path / "bin"
+            fake_bin.mkdir()
+
+            cfg = {"gdrive": {"type": "drive", "token": json.dumps({"refresh_token": "ok_tok"})}}
+            fake_rclone = fake_bin / "rclone"
+            fake_rclone.write_text(
+                "#!/usr/bin/env bash\n"
+                'if [[ "$1" == "listremotes" ]]; then echo "gdrive:"; exit 0; fi\n'
+                f'if [[ "$1" == "config" && "$2" == "dump" ]]; then echo \'{json.dumps(cfg)}\'; exit 0; fi\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            fake_rclone.chmod(0o755)
+            fake_tmux = fake_bin / "tmux"
+            fake_tmux.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+            fake_tmux.chmod(0o755)
+
+            local_dir = tmp_path / "bridge"
+            local_dir.mkdir()
+            (local_dir / ".env").write_text("RCLONE_REMOTE=gdrive,root_folder_id=LOCKTEST\nDRIVE_BRIDGE_DIR=\n", encoding="utf-8")
+            fake_watcher = local_dir / "antigem_watcher.sh"
+            fake_watcher.write_text(
+                "#!/usr/bin/env bash\n"
+                f'echo "$$" > "{local_dir}/watcher.pid"\n'
+                "sleep 15\n",
+                encoding="utf-8",
+            )
+            fake_watcher.chmod(0o755)
+
+            env = os.environ.copy()
+            env.pop("RCLONE_REMOTE", None)
+            env.pop("DRIVE_BRIDGE_DIR", None)
+            env["LOCAL_BRIDGE_DIR"] = str(local_dir)
+            env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+
+            # 1. Start watcher via autostart
+            p1 = subprocess.run(["bash", str(AUTOSTART_SH), "--verbose"], env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(p1.returncode, 0, p1.stderr)
+            for _ in range(20):
+                if (local_dir / "watcher.pid").is_file():
+                    break
+                time.sleep(0.1)
+            pid1 = int((local_dir / "watcher.pid").read_text(encoding="utf-8").strip())
+
+            # 2. Immediately check that autostart.lock is NOT held by the spawned watcher!
+            lock_check = subprocess.run(
+                ["flock", "-n", str(local_dir / "autostart.lock"), "true"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            self.assertEqual(lock_check.returncode, 0, "FD 9 lock leaked to spawned background watcher!")
+
+            # 3. Immediately run --restart and verify a brand-new watcher PID is started
+            p2 = subprocess.run(["bash", str(AUTOSTART_SH), "--restart", "--verbose"], env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(p2.returncode, 0, p2.stderr)
+            pid2 = pid1
+            for _ in range(30):
+                if (local_dir / "watcher.pid").is_file():
+                    cur = (local_dir / "watcher.pid").read_text(encoding="utf-8").strip()
+                    if cur.isdigit() and int(cur) != pid1:
+                        pid2 = int(cur)
+                        break
+                time.sleep(0.1)
+            self.assertNotEqual(pid1, pid2, f"--restart did not spawn a new watcher PID! stderr={p2.stderr}")
+            for pid in (pid1, pid2):
+                try:
+                    os.kill(pid, 15)
+                except OSError:
+                    pass

@@ -211,7 +211,7 @@ _start_watcher() {
   local started=0
   if command -v tmux >/dev/null 2>&1; then
     local tmux_err=""
-    if tmux_err="$(tmux new-session -d -s antigem-bridge "WORKSPACE_DIR=\"$HOME\" LOCAL_BRIDGE_DIR=\"$LOCAL_DIR\" bash \"$WATCHER\" 2>&1 | tee -a \"$LOCAL_DIR/watcher.log\"" 2>&1)"; then
+    if tmux_err="$(tmux new-session -d -s antigem-bridge "WORKSPACE_DIR=\"$HOME\" LOCAL_BRIDGE_DIR=\"$LOCAL_DIR\" bash \"$WATCHER\" 2>&1 | tee -a \"$LOCAL_DIR/watcher.log\"" 2>&1 9>&-)"; then
       sleep 1
       if tmux has-session -t antigem-bridge 2>/dev/null; then
         started=1
@@ -226,9 +226,9 @@ _start_watcher() {
 
   if [[ "$started" -eq 0 ]]; then
     if command -v setsid >/dev/null 2>&1; then
-      WORKSPACE_DIR="$HOME" LOCAL_BRIDGE_DIR="$LOCAL_DIR" setsid bash "$WATCHER" >>"$LOCAL_DIR/watcher.log" 2>&1 </dev/null &
+      WORKSPACE_DIR="$HOME" LOCAL_BRIDGE_DIR="$LOCAL_DIR" setsid bash "$WATCHER" >>"$LOCAL_DIR/watcher.log" 2>&1 </dev/null 9>&- &
     else
-      WORKSPACE_DIR="$HOME" LOCAL_BRIDGE_DIR="$LOCAL_DIR" nohup bash "$WATCHER" >>"$LOCAL_DIR/watcher.log" 2>&1 </dev/null &
+      WORKSPACE_DIR="$HOME" LOCAL_BRIDGE_DIR="$LOCAL_DIR" nohup bash "$WATCHER" >>"$LOCAL_DIR/watcher.log" 2>&1 </dev/null 9>&- &
     fi
     _log "Started watcher as detached background process (pid $!)."
   fi
@@ -255,10 +255,10 @@ _start_services() {
   if ([[ "$FORCE_RESTART" -eq 1 ]] || ! _ui_alive) && [[ -f "$UI_SERVER" ]] && command -v python3 >/dev/null 2>&1; then
     if command -v tmux >/dev/null 2>&1; then
       tmux kill-session -t bridger-ui 2>/dev/null || true
-      tmux new-session -d -s bridger-ui "LOCAL_BRIDGE_DIR=\"$LOCAL_DIR\" python3 \"$UI_SERVER\" --port \"$UI_PORT\" >>\"$LOCAL_DIR/ui_server.log\" 2>&1" </dev/null >/dev/null 2>&1 || true
+      tmux new-session -d -s bridger-ui "LOCAL_BRIDGE_DIR=\"$LOCAL_DIR\" python3 \"$UI_SERVER\" --port \"$UI_PORT\" >>\"$LOCAL_DIR/ui_server.log\" 2>&1" </dev/null >/dev/null 2>&1 9>&- || true
       _log "Started bridger_ui_server.py in tmux session 'bridger-ui' on 127.0.0.1:$UI_PORT."
     else
-      nohup python3 "$UI_SERVER" --port "$UI_PORT" </dev/null >>"$LOCAL_DIR/ui_server.log" 2>&1 &
+      nohup python3 "$UI_SERVER" --port "$UI_PORT" </dev/null >>"$LOCAL_DIR/ui_server.log" 2>&1 9>&- &
       _log "Started bridger_ui_server.py on 127.0.0.1:$UI_PORT."
     fi
   fi
@@ -266,8 +266,14 @@ _start_services() {
 
 if command -v flock >/dev/null 2>&1; then
   (
-    flock -n 9 || exit 0
-    _start_services
+    if flock -w 5 9; then
+      _start_services
+    elif [[ "$FORCE_RESTART" -eq 1 ]]; then
+      _log "Lock $LOCK_FILE busy after 5s; forcing --restart anyway."
+      _start_services
+    else
+      _log "Lock $LOCK_FILE busy after 5s; skipping concurrent autostart."
+    fi
   ) 9>"$LOCK_FILE"
 else
   _start_services
