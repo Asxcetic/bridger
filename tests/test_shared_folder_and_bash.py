@@ -276,3 +276,70 @@ class TestAntiFragilityHardening(unittest.TestCase):
             )
             self.assertEqual(backend.rclone_remote, "gdrive,root_folder_id=UI_SHARED")
             self.assertEqual(backend.drive_bridge_dir, "")
+
+    def test_autostart_starts_watcher_with_and_without_rclone_remote_in_env(self):
+        for env_body in ("POLL_INTERVAL=5\n", "RCLONE_REMOTE=gdrive,root_folder_id=SHARED123\nDRIVE_BRIDGE_DIR=\n"):
+            with self.subTest(env_body=env_body.strip()):
+                with tempfile.TemporaryDirectory() as tmp:
+                    tmp_path = Path(tmp)
+                    fake_bin = tmp_path / "bin"
+                    fake_bin.mkdir()
+
+                    # Fake rclone with valid gdrive token
+                    cfg = {"gdrive": {"type": "drive", "token": json.dumps({"refresh_token": "ok_tok"})}}
+                    fake_rclone = fake_bin / "rclone"
+                    fake_rclone.write_text(
+                        "#!/usr/bin/env bash\n"
+                        'if [[ "$1" == "listremotes" ]]; then echo "gdrive:"; exit 0; fi\n'
+                        f'if [[ "$1" == "config" && "$2" == "dump" ]]; then echo \'{json.dumps(cfg)}\'; exit 0; fi\n'
+                        "exit 0\n",
+                        encoding="utf-8",
+                    )
+                    fake_rclone.chmod(0o755)
+
+                    # Fake tmux that fails so fallback detached background path is exercised cleanly
+                    fake_tmux = fake_bin / "tmux"
+                    fake_tmux.write_text("#!/usr/bin/env bash\nexit 1\n", encoding="utf-8")
+                    fake_tmux.chmod(0o755)
+
+                    # Fake watcher that writes watcher.pid + marker + sleeps briefly
+                    local_dir = tmp_path / "bridge"
+                    local_dir.mkdir()
+                    (local_dir / ".env").write_text(env_body, encoding="utf-8")
+                    fake_watcher = local_dir / "antigem_watcher.sh"
+                    marker = local_dir / "started.ok"
+                    fake_watcher.write_text(
+                        "#!/usr/bin/env bash\n"
+                        f'echo "$$" > "{local_dir}/watcher.pid"\n'
+                        f'echo "started" > "{marker}"\n'
+                        "sleep 5\n",
+                        encoding="utf-8",
+                    )
+                    fake_watcher.chmod(0o755)
+
+                    env = os.environ.copy()
+                    env.pop("RCLONE_REMOTE", None)
+                    env.pop("DRIVE_BRIDGE_DIR", None)
+                    env["LOCAL_BRIDGE_DIR"] = str(local_dir)
+                    env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+
+                    proc = subprocess.run(
+                        ["bash", str(AUTOSTART_SH), "--verbose"],
+                        env=env,
+                        capture_output=True,
+                        text=True,
+                        timeout=15,
+                    )
+                    self.assertEqual(proc.returncode, 0, proc.stderr)
+                    # Wait briefly for detached child to write marker
+                    import time
+                    for _ in range(20):
+                        if marker.is_file():
+                            break
+                        time.sleep(0.1)
+                    self.assertTrue(marker.is_file(), f"Watcher did not start. stderr={proc.stderr}")
+                    pid = int((local_dir / "watcher.pid").read_text(encoding="utf-8").strip())
+                    try:
+                        os.kill(pid, 15)
+                    except OSError:
+                        pass

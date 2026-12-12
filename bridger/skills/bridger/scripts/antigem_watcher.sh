@@ -6,6 +6,13 @@ set -euo pipefail
 # dispatches up to MAX_WORKERS parallel workers (via AntiGem Chat UI or CLI),
 # and uploads results to outbox/.
 
+# Ensure Termux / AntiGem / standard bin paths are available in non-interactive boots
+for _bin_dir in   "/data/user/0/ai.antigem/files/usr/bin"   "/data/data/com.termux/files/usr/bin"   "$HOME/.local/bin"   "/usr/local/bin"   "/usr/bin"   "/bin"; do
+  if [[ -d "$_bin_dir" && ":$PATH:" != *":$_bin_dir:"* ]]; then
+    export PATH="$_bin_dir:$PATH"
+  fi
+done
+
 LOCAL_DIR="${LOCAL_BRIDGE_DIR:-$HOME/.antigem_bridge}"
 ENV_FILE="${BRIDGE_ENV_FILE:-$LOCAL_DIR/.env}"
 
@@ -1126,9 +1133,10 @@ PY
 }
 
 if [[ "${ANTIGEM_WATCHER_SOURCE_ONLY:-0}" != "1" ]]; then
+  echo "$$" > "$LOCAL_DIR/watcher.pid"
   ensure_ui_server
   sync_chats_from_drive
-  echo "[AntiGem Bridge] Watching ${BRIDGER_REMOTE_ROOT}inbox every ${POLL_INTERVAL}s (agent: $AGENT_BIN, reply_mode: $REPLY_MODE, alert_on_error: $ALERT_ON_ERROR, max_workers: $MAX_WORKERS, chats_sync_every: $CHATS_SYNC_EVERY, show_in_ui: $SHOW_IN_UI, workspace: $WORKSPACE_DIR)"
+  echo "[AntiGem Bridge] Watching ${BRIDGER_REMOTE_ROOT}inbox every ${POLL_INTERVAL}s (pid: $$, agent: $AGENT_BIN, reply_mode: $REPLY_MODE, alert_on_error: $ALERT_ON_ERROR, max_workers: $MAX_WORKERS, chats_sync_every: $CHATS_SYNC_EVERY, show_in_ui: $SHOW_IN_UI, workspace: $WORKSPACE_DIR)"
 
   _WATCHER_SELF_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/$(basename "${BASH_SOURCE[0]}")"
   _START_SELF_FP="$(_file_fingerprint "$_WATCHER_SELF_PATH")"
@@ -1179,7 +1187,7 @@ if [[ "${ANTIGEM_WATCHER_SOURCE_ONLY:-0}" != "1" ]]; then
     shopt -s nullglob
     for task_file in "$LOCAL_DIR/inbox"/*.md "$LOCAL_DIR/inbox"/*.txt; do
       base_name="$(basename "$task_file")"
-      file_sha="$(sha256sum "$task_file" 2>/dev/null | awk '{print $1}')"
+      file_sha="$(sha256sum "$task_file" 2>/dev/null | awk '{print $1}' || true)"
       seen_key="${file_sha}|${base_name}"
       if [[ -n "$file_sha" ]] && grep -Fqx "$seen_key" "$INBOX_SEEN_FILE" 2>/dev/null; then
         echo "[AntiGem Bridge] Skipping duplicate stuck inbox file: $base_name (already processed; renaming to .done on Drive)"
@@ -1205,7 +1213,7 @@ if [[ "${ANTIGEM_WATCHER_SOURCE_ONLY:-0}" != "1" ]]; then
 
       slot_dir="$(mktemp -d "$LOCAL_DIR/processing/slot_XXXXXX")"
       slot_file="$slot_dir/$base_name"
-      mv "$task_file" "$slot_file"
+      mv "$task_file" "$slot_file" || { rmdir "$slot_dir" 2>/dev/null || true; continue; }
 
       process_task "$slot_dir" "$slot_file" "$base_name" &
       worker_pids+=("$!")
