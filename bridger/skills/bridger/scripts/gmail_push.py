@@ -209,6 +209,13 @@ def resolve_body(body: str | None, body_file: str | None) -> str:
     return ""
 
 
+def verify_gmail_login(address: str, app_password: str) -> None:
+    """Verify Gmail SMTP SSL authentication without sending a message."""
+    clean_password = (app_password or "").replace(" ", "").strip()
+    with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=30) as server:
+        server.login(address, clean_password)
+
+
 def send_gmail(
     address: str,
     app_password: str,
@@ -218,6 +225,7 @@ def send_gmail(
 ) -> None:
     """Send an email to to_address (defaulting to address) via Gmail SMTP SSL."""
     recipient = (to_address or "").strip() or address
+    clean_password = (app_password or "").replace(" ", "").strip()
     msg = EmailMessage()
     msg["From"] = address
     msg["To"] = recipient
@@ -225,7 +233,7 @@ def send_gmail(
     msg.set_content(body or "")
 
     with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=30) as server:
-        server.login(address, app_password)
+        server.login(address, clean_password)
         server.send_message(msg)
 
 
@@ -233,8 +241,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Send tagged bridge notifications via Gmail SMTP SSL.")
     parser.add_argument(
         "--tag",
-        required=True,
-        type=validate_tag,
+        required=False,
+        default="",
         help="Notification tag (To-Gemini, AntiGem-Done, AntiGem-Alert, or <tag>:<chat_slug>)",
     )
     parser.add_argument(
@@ -249,17 +257,51 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     body_group.add_argument("--body", default=None, help="Message body text")
     body_group.add_argument("--body-file", default=None, help="Path to file containing message body")
     parser.add_argument("--dry-run", action="store_true", help="Print payload without sending via SMTP")
+    parser.add_argument("--verify-only", action="store_true", help="Verify Gmail SMTP SSL login without sending an email")
     parser.add_argument("--strict", action="store_true", help="Exit 1 if .env is missing/incomplete")
     parser.add_argument(
         "--env-file",
         default=os.environ.get("GMAIL_ENV_FILE") or DEFAULT_ENV_PATH,
         help=f"Path to .env file (default: {DEFAULT_ENV_PATH})",
     )
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if not args.verify_only:
+        if not args.tag:
+            parser.error("--tag is required unless --verify-only is set")
+        args.tag = validate_tag(args.tag)
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    env_path = os.path.expanduser(args.env_file)
+    accounts, primary, default_to = load_accounts(env_path)
+
+    if args.verify_only:
+        if primary is None:
+            print(
+                f"[gmail_push] Cannot verify: {env_path} is missing GMAIL_ADDRESS / GMAIL_APP_PASSWORD.",
+                file=sys.stderr,
+            )
+            return 1
+        explicit_to = (getattr(args, "to", "") or "").strip()
+        target = explicit_to if (explicit_to and EMAIL_RE.fullmatch(explicit_to)) else (default_to or primary[0])
+        address, app_password = select_sender_for_recipient(accounts, primary, target)
+        try:
+            verify_gmail_login(address, app_password)
+        except smtplib.SMTPAuthenticationError as exc:
+            print(
+                "[gmail_push] Gmail authentication failed (535). Ensure 2-Step Verification is enabled "
+                f"and use a 16-character App Password (not your regular Google password). Details: {exc}",
+                file=sys.stderr,
+            )
+            return 1
+        except (smtplib.SMTPException, OSError) as exc:
+            print(f"[gmail_push] SMTP connection failed: {exc}", file=sys.stderr)
+            return 1
+        print(f"[gmail_push] SMTP_AUTH_OK ({address})")
+        return 0
+
     subject = build_subject(args.tag, args.subject_suffix, args.chat)
 
     try:
@@ -268,14 +310,12 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[gmail_push] Cannot read body file: {exc}", file=sys.stderr)
         return 1
 
-    env_path = os.path.expanduser(args.env_file)
-    accounts, primary, default_to = load_accounts(env_path)
     if primary is None:
         print(
             f"[gmail_push] Setup notice: {env_path} is missing, empty, or lacks "
             "GMAIL_ADDRESS / GMAIL_APP_PASSWORD. Copy ~/.antigem_bridge/.env.example "
             "to ~/.antigem_bridge/.env and configure a Google App Password "
-            "(see ~/projects/gemini-bridge/SETUP_GMAIL.md).",
+            "(see bridger/skills/bridger/setup-gmail.md).",
             file=sys.stderr,
         )
         if args.dry_run:

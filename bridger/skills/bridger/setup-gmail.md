@@ -26,9 +26,10 @@ GMAIL_ADDRESS=yourname@gmail.com
 GMAIL_APP_PASSWORD=xxxx xxxx xxxx xxxx
 ```
 
-Test without sending an email:
+Verify SMTP login without sending an email, or test dry-run formatting:
 
 ```bash
+python3 ~/.antigem_bridge/gmail_push.py --verify-only
 python3 ~/.antigem_bridge/gmail_push.py --tag AntiGem-Done --subject-suffix "Test" --body "Hello from AntiGem Bridge" --dry-run
 ```
 

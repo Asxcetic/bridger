@@ -26,7 +26,8 @@
 * **Zero servers, zero port forwarding, zero monthly VPS bills:** Everything syncs quietly through your own Google Drive. No tunnels, no webhooks, and no complex networking.
 * **Built-in `agent-harness` discipline for cloud chats:** Ships with a generic cloud-side `agent-harness` skill (5-stage Inspect → Plan → Execute → Verify → Ledger loop, `plan`/`default`/`auto` modes, context-budget pointer demotion, and 2-failure re-plan triggers) so your cloud AI works with IDE/CLI-grade rigor by default.
 * **Built-in safety nets while you're away:** Automatically saves a clean restore point before editing your code, blocks dangerous commands, and stops itself instead of burning tokens if it gets stuck repeating the same error.
-* **Works silently or wakes your cloud chat with a 1-line ping:** Start right away with quiet Google Drive replies (no email setup needed), or turn on Gmail notifications—emails send only a tiny 1-line wake-up ping pointing straight to your project's live `BOARD.json` / receipt on Drive, keeping token usage ultra-low.
+* **Wakes your cloud chat fast with a 1-line ping (or runs Drive-only):** Recommended **Email mode** (`EMAIL_FORMAT=minimal`) sends only a tiny 1-line Gmail wake-up ping pointing straight to your project's live `BOARD.json` / receipt on Drive, keeping token usage ultra-low—or use **Drive-only mode** if you want zero Gmail setup.
+* **Built-in Setup & Health Wizard (`/setup` + `bridger_setup.py doctor`):** Includes a local web wizard at `http://127.0.0.1:8788/setup` and an 8-layer diagnostic CLI (`bridger_setup.py doctor`) with 1-click Google Cloud OAuth JSON import and live Gmail SMTP verification.
 * **Clean, fast shared workspace (`BOARD.json` + 24h auto-archive):** Each project keeps one tiny living state file plus compact JSON receipts, while old `outbox/` logs archive automatically every 24 hours so fresh chats stay fast.
 * **Run multiple tasks at once without file conflicts:** Kick off several jobs in parallel—each task stays safely isolated so nothing gets overwritten.
 * **Simple mobile control panel:** Check status and pick which cloud chat you want to message from a clean Target Chat dropdown right on your device.
@@ -48,9 +49,11 @@ Open **AntiGem** (or **Claude Code, Codex, OpenCode, or Antigravity**), start a 
 *(Using AntiGem's plugin menu instead? Go to **Settings → Custom AntiGem Plugins → Repositories**, add `Saleem7x3/bridger`, tap **Install**, then open a chat with `/plu:bridger:bridger` and ask it to set Bridger up for you.)*
 
 **What you'll be asked to tap during Step 1:**
-1. **Pick your preferences:** Choose your default local CLI (Antigravity, Claude Code, Codex, or OpenCode) and your reply mode (**Drive-only** is the fastest zero-setup default; choose **Email** or **Both** only if you want Gmail wake-up alerts).
-2. **Sign in to Google Drive once:** A Google login page will open so Bridger can create your `AntiGem_Bridge` folder. **Sign in with the exact same Google account you use in your cloud chatbot.**
-3. **Optional — Gmail App Password (skip if using Drive-only):** Only if you turn on email replies or error alerts, Google requires a 16-character **App Password** instead of your regular password (turn on **2-Step Verification** in your Google Account → search **App passwords** → create one named **Bridger**).
+1. **Pick your preferences:** Choose your default local CLI (Antigravity, Claude Code, Codex, or OpenCode) and your reply mode (**Email** with `EMAIL_FORMAT=minimal` is recommended for instant 1-line wake-ups; choose **Drive-only** if you want to skip Gmail setup).
+2. **Sign in to Google Drive once:** A Google login page will open so Bridger (`rclone`) can create your `AntiGem_Bridge` folder. **Sign in with the exact same Google account you use in your cloud chatbot.** *(If Google shows `Error 403: rate_limit_exceeded`, open `http://127.0.0.1:8788/setup` or let your local AI guide you through a personal Google Cloud OAuth Client ID—it takes ~2 minutes and fixes 403 permanently.)*
+3. **Gmail App Password (for recommended Email mode / alerts):** Google requires a 16-character **App Password** instead of your regular password (turn on **2-Step Verification** in your Google Account → open `https://myaccount.google.com/apppasswords` → create one named **Bridger**).
+
+*(Prefer running it yourself? Clone the repo and run `./install.sh`, then open `http://127.0.0.1:8788/setup` in your browser.)*
 
 ---
 
@@ -85,6 +88,9 @@ Once the test succeeds, you can talk to your cloud chatbot normally—for exampl
 
 | Common Snag | Why It Happens | Quick Fix |
 | --- | --- | --- |
+| **Google shows `Error 403: rate_limit_exceeded` during Drive login** | `rclone`'s shared global OAuth app hit Google's sign-in rate limit (switching Gmail accounts won't bypass it). | Open `http://127.0.0.1:8788/setup` → **Step 2 → "Got Error 403?"** and connect a free personal Google Cloud **Desktop app** Client ID (or let your local AI set it up via Browser MCP). |
+| **Google says *"rclone already has some access"* or *"Google hasn't verified this app"*** | You authorized `rclone` before, or you're using your own unverified personal Google Cloud test app. | Tap **Continue** (both are normal). To revoke prior `rclone` access anytime, visit `https://myaccount.google.com/connections`. |
+| **AntiGem's Marketplace Google Drive plugin didn't connect Bridger** | AntiGem's `gdrive` plugin is a separate interactive tool and its `4/0A...` code can't be used by `rclone`. | Connect Drive through `rclone` via `http://127.0.0.1:8788/setup` or `python3 ~/.antigem_bridge/bridger_setup.py auth-drive`. |
 | **Tasks run twice or emails go to the wrong inbox** | Your phone's Drive login and your cloud chatbot are on two different Google accounts. | Sign in to Drive on your device with the **same Google account** your cloud chatbot uses. |
 | **Gmail notifications fail to log in** | Google blocks regular passwords for automated sign-in. | Turn on **2-Step Verification** in Google Account Security and generate a 16-character **App Password**. |
 | **Cloud chatbot can't read GitHub** | Some cloud chat sessions block direct GitHub browsing. | Tell it: *"Read `AntiGem_Bridge/bridger-setup/SETUP_CLOUD.md` from my Google Drive."* |

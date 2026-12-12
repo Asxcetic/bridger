@@ -93,22 +93,53 @@ fi
 mkdir -p "$LOCAL_DIR"
 LOCK_FILE="$LOCAL_DIR/autostart.lock"
 
+_rclone_remote_ready() {
+  local remote="${RCLONE_REMOTE:-gdrive}"
+  rclone listremotes 2>/dev/null | grep -q "^${remote}:" || return 1
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$remote" <<'PY' >/dev/null 2>&1
+import json, subprocess, sys
+remote = sys.argv[1]
+try:
+    raw = subprocess.check_output(["rclone", "config", "dump"], stderr=subprocess.DEVNULL, text=True, timeout=5)
+    cfg = json.loads(raw or "{}")
+    sec = cfg.get(remote) or {}
+    tok_raw = sec.get("token")
+    if not tok_raw:
+        sys.exit(1)
+    tok = json.loads(tok_raw) if isinstance(tok_raw, str) else tok_raw
+    if not isinstance(tok, dict) or not (tok.get("access_token") or tok.get("refresh_token")):
+        sys.exit(1)
+except Exception:
+    sys.exit(1)
+PY
+    return $?
+  fi
+  rclone config show "$remote" 2>/dev/null | grep -q '"refresh_token"\|"access_token"'
+}
+
 _start_services() {
-  # Only start watcher if rclone remote gdrive: is configured (avoid error loops on brand-new installs)
+  # Only start watcher if rclone remote gdrive: has a valid OAuth token (avoid error loops on partial/brand-new installs)
   if ! _watcher_alive; then
     if command -v tmux >/dev/null 2>&1 && command -v rclone >/dev/null 2>&1; then
-      if rclone listremotes 2>/dev/null | grep -q "^${RCLONE_REMOTE:-gdrive}:"; then
+      if _rclone_remote_ready; then
         tmux new-session -d -s antigem-bridge "WORKSPACE_DIR=\"$HOME\" LOCAL_BRIDGE_DIR=\"$LOCAL_DIR\" \"$WATCHER\"" </dev/null >/dev/null 2>&1 || true
         _log "Started tmux session 'antigem-bridge'."
       else
-        _log "rclone remote '${RCLONE_REMOTE:-gdrive}:' not configured yet; skipping watcher start."
+        _log "rclone remote '${RCLONE_REMOTE:-gdrive}:' missing or has empty OAuth token; skipping watcher start (visit http://127.0.0.1:$UI_PORT/setup)."
       fi
     fi
   fi
 
   if ! _ui_alive && [[ -f "$UI_SERVER" ]] && command -v python3 >/dev/null 2>&1; then
-    nohup python3 "$UI_SERVER" --port "$UI_PORT" </dev/null >>"$LOCAL_DIR/ui_server.log" 2>&1 &
-    _log "Started bridger_ui_server.py on 127.0.0.1:$UI_PORT."
+    if command -v tmux >/dev/null 2>&1; then
+      tmux kill-session -t bridger-ui 2>/dev/null || true
+      tmux new-session -d -s bridger-ui "LOCAL_BRIDGE_DIR=\"$LOCAL_DIR\" python3 \"$UI_SERVER\" --port \"$UI_PORT\" >>\"$LOCAL_DIR/ui_server.log\" 2>&1" </dev/null >/dev/null 2>&1 || true
+      _log "Started bridger_ui_server.py in tmux session 'bridger-ui' on 127.0.0.1:$UI_PORT."
+    else
+      nohup python3 "$UI_SERVER" --port "$UI_PORT" </dev/null >>"$LOCAL_DIR/ui_server.log" 2>&1 &
+      _log "Started bridger_ui_server.py on 127.0.0.1:$UI_PORT."
+    fi
   fi
 }
 

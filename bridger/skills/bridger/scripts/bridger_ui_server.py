@@ -36,6 +36,10 @@ try:
     import bridger_harness  # noqa: E402
 except ImportError:
     bridger_harness = None  # type: ignore[assignment]
+try:
+    import bridger_setup  # noqa: E402
+except ImportError:
+    bridger_setup = None  # type: ignore[assignment]
 
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = int(os.environ.get("BRIDGER_UI_PORT", "8788"))
@@ -510,6 +514,15 @@ class BridgerBackend:
         self.rclone_remote = rclone_remote
         self.drive_bridge_dir = drive_bridge_dir
         self.mcp = McpBridgeClient(mcp_config_path)
+        self.drive_auth = (
+            bridger_setup.DriveAuthSessionManager(
+                bridge_dir=bridge_dir,
+                remote=rclone_remote,
+                drive_dir=drive_bridge_dir,
+            )
+            if bridger_setup is not None
+            else None
+        )
 
     def env_config(self) -> dict[str, str]:
         return parse_env_file(self.bridge_dir / ".env")
@@ -1848,6 +1861,106 @@ class BridgerBackend:
             return 500, {"ok": False, "error": (proc.stderr or proc.stdout or "Failed to start tmux session").strip()}
         return 200, {"ok": True, "already_running": False, "message": "Started 'antigem-bridge' tmux session."}
 
+    def get_setup_status(self, fresh: bool = False, verify_smtp: bool = False) -> tuple[int, dict]:
+        if bridger_setup is None:
+            return 500, {"ok": False, "error": "bridger_setup.py is not installed."}
+        data = bridger_setup.run_doctor(
+            bridge_dir=self.bridge_dir,
+            remote=self.rclone_remote,
+            drive_dir=self.drive_bridge_dir,
+            live_drive=fresh,
+            verify_smtp=verify_smtp,
+        )
+        data["drive_auth"] = self.drive_auth.snapshot() if self.drive_auth else {"status": "idle"}
+        return 200, data
+
+    def update_setup_config(self, payload: dict) -> tuple[int, dict]:
+        if bridger_setup is None:
+            return 500, {"ok": False, "error": "bridger_setup.py is not installed."}
+        updates: dict[str, str] = {}
+        agent_bin = str(payload.get("agent_bin") or "").strip().lower()
+        if agent_bin:
+            if agent_bin not in ("agy", "claude", "codex", "opencode"):
+                return 400, {"ok": False, "error": "agent_bin must be agy, claude, codex, or opencode."}
+            updates["AGENT_BIN"] = agent_bin
+        reply_mode = str(payload.get("reply_mode") or "").strip().lower()
+        if reply_mode:
+            if reply_mode not in ("email", "both", "drive"):
+                return 400, {"ok": False, "error": "reply_mode must be email, both, or drive."}
+            updates["REPLY_MODE"] = reply_mode
+        email_format = str(payload.get("email_format") or "").strip().lower()
+        if email_format in ("minimal", "verbose"):
+            updates["EMAIL_FORMAT"] = email_format
+        if "alert_on_error" in payload:
+            updates["ALERT_ON_ERROR"] = "1" if bool(payload["alert_on_error"]) else "0"
+        if not updates:
+            return 400, {"ok": False, "error": "No valid configuration fields provided."}
+
+        env_path = self.bridge_dir / ".env"
+        bridger_setup.upsert_env_vars(env_path, updates, example_path=self.bridge_dir / ".env.example")
+        if agent_bin:
+            bridger_setup.ensure_reporting_rule(agent_bin)
+        running, _ = self._watcher_tmux_status()
+        if running:
+            bridger_setup.restart_watcher(self.bridge_dir)
+        return 200, {"ok": True, "updated": updates, "defaults": self.resolved_defaults()}
+
+    def start_drive_auth(self, payload: dict) -> tuple[int, dict]:
+        if self.drive_auth is None:
+            return 500, {"ok": False, "error": "bridger_setup.py is not installed."}
+        res = self.drive_auth.start(
+            client_id=str(payload.get("client_id") or ""),
+            client_secret=str(payload.get("client_secret") or ""),
+            client_json=str(payload.get("client_json") or ""),
+        )
+        return (200 if res.get("ok") else 400), res
+
+    def get_drive_auth_status(self) -> tuple[int, dict]:
+        if self.drive_auth is None:
+            return 500, {"ok": False, "error": "bridger_setup.py is not installed."}
+        return 200, {"ok": True, **self.drive_auth.snapshot()}
+
+    def cancel_drive_auth(self) -> tuple[int, dict]:
+        if self.drive_auth is None:
+            return 500, {"ok": False, "error": "bridger_setup.py is not installed."}
+        return 200, {"ok": True, **self.drive_auth.cancel()}
+
+    def save_gmail_setup(self, payload: dict) -> tuple[int, dict]:
+        if bridger_setup is None:
+            return 500, {"ok": False, "error": "bridger_setup.py is not installed."}
+        res = bridger_setup.configure_gmail(
+            email=str(payload.get("email") or ""),
+            app_password=str(payload.get("app_password") or ""),
+            bridge_dir=self.bridge_dir,
+            to_email=str(payload.get("to_email") or ""),
+            reply_mode=str(payload.get("reply_mode") or "").strip().lower(),
+            verify=bool(payload.get("verify", True)),
+        )
+        if res.get("ok") and bool(payload.get("send_test", False)):
+            code, send_res = self.send_to_gemini(
+                {
+                    "delivery": "email",
+                    "subject_suffix": "Bridger Setup Test",
+                    "message": "Your Bridger Gmail notification setup is working!",
+                    "to_email": str(payload.get("to_email") or payload.get("email") or ""),
+                }
+            )
+            res["test_email"] = send_res
+            if code != 200:
+                return code, {"ok": False, "error": send_res.get("error") or "Test email failed", **res}
+        return (200 if res.get("ok") else 400), res
+
+    def install_autostart_hooks(self) -> tuple[int, dict]:
+        installer = self.bridge_dir / "install_autostart.sh"
+        if not installer.is_file():
+            return 404, {"ok": False, "error": f"install_autostart.sh not found at {installer}"}
+        os.chmod(installer, 0o755)
+        env = os.environ.copy()
+        env["LOCAL_BRIDGE_DIR"] = str(self.bridge_dir)
+        proc = subprocess.run([str(installer), "--install"], capture_output=True, text=True, env=env, timeout=20)
+        out = "\n".join(x.strip() for x in (proc.stdout, proc.stderr) if x.strip())
+        return (200 if proc.returncode == 0 else 500), {"ok": proc.returncode == 0, "detail": out}
+
 
 SEND_TO_GEMINI_HTML = """<!doctype html>
 <html lang="en">
@@ -1877,6 +1990,10 @@ SEND_TO_GEMINI_HTML = """<!doctype html>
 </head>
 <body>
   <div class="card">
+    <div class="row" style="justify-content:space-between;margin-bottom:12px;gap:8px;">
+      <a href="/" style="flex:1;text-align:center;padding:8px;border-radius:8px;background:var(--accent);color:#fff;text-decoration:none;font-size:13px;font-weight:600;">Send to Gemini</a>
+      <a href="/setup" style="flex:1;text-align:center;padding:8px;border-radius:8px;background:#1e2433;color:var(--text);text-decoration:none;font-size:13px;border:1px solid var(--border);">Setup &amp; Health</a>
+    </div>
     <h1>Send to Gemini</h1>
     <p class="sub">Route messages to Global <code>[To-Gemini]</code> or any synced cloud chat.</p>
 
@@ -1987,6 +2104,376 @@ SEND_TO_GEMINI_HTML = """<!doctype html>
 """
 
 
+SETUP_WIZARD_HTML = """<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Bridger — Setup &amp; Health</title>
+  <style>
+    :root { color-scheme: dark; --bg: #0f1117; --card: #171a23; --panel: #11151f; --border: #272c3a; --text: #e8ecf4; --muted: #98a2b3; --accent: #4f8cff; --ok: #5bd68a; --warn: #f5b942; --err: #ff6b6b; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); padding: 16px; line-height: 1.45; }
+    .wrap { max-width: 720px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+    .card { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+    .nav { display: flex; gap: 8px; }
+    .nav a { flex: 1; text-align: center; padding: 9px; border-radius: 8px; text-decoration: none; font-size: 13px; font-weight: 600; border: 1px solid var(--border); background: #1e2433; color: var(--text); }
+    .nav a.active { background: var(--accent); border-color: var(--accent); color: #fff; }
+    h1 { font-size: 18px; margin: 0 0 4px; }
+    h2 { font-size: 15px; margin: 0 0 8px; }
+    .sub { color: var(--muted); font-size: 13px; margin: 0 0 10px; }
+    .chk { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; padding: 8px 10px; border-radius: 8px; background: var(--panel); border: 1px solid var(--border); margin-top: 8px; font-size: 13px; }
+    .badge { font-size: 11px; font-weight: 700; padding: 2px 8px; border-radius: 99px; text-transform: uppercase; white-space: nowrap; }
+    .badge.pass { background: rgba(91,214,138,.16); color: var(--ok); }
+    .badge.warn { background: rgba(245,185,66,.16); color: var(--warn); }
+    .badge.fail { background: rgba(255,107,107,.16); color: var(--err); }
+    .detail { color: var(--muted); font-size: 12px; margin-top: 2px; word-break: break-word; }
+    .hint { color: #ffd685; font-size: 12px; margin-top: 4px; }
+    label { display: block; font-size: 12px; color: var(--muted); margin: 10px 0 5px; }
+    select, input, textarea, button { width: 100%; border-radius: 8px; border: 1px solid var(--border); background: #0f121a; color: var(--text); padding: 10px 12px; font-size: 14px; }
+    textarea { min-height: 82px; font-family: monospace; font-size: 12px; }
+    .row { display: flex; gap: 8px; align-items: center; }
+    .row > * { flex: 1; }
+    .btn { margin-top: 10px; cursor: pointer; font-weight: 600; background: #1e2433; }
+    .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn:disabled { opacity: 0.55; cursor: default; }
+    .note { background: rgba(79,140,255,.1); border: 1px solid rgba(79,140,255,.35); border-radius: 8px; padding: 10px 12px; font-size: 12px; color: #cfe0ff; margin-top: 8px; }
+    .warnbox { background: rgba(245,185,66,.1); border: 1px solid rgba(245,185,66,.35); border-radius: 8px; padding: 10px 12px; font-size: 12px; color: #ffe4ad; margin-top: 8px; }
+    details { margin-top: 10px; background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; }
+    summary { cursor: pointer; font-size: 13px; font-weight: 600; }
+    .status { margin-top: 8px; font-size: 13px; min-height: 18px; color: var(--muted); }
+    .status.ok { color: var(--ok); }
+    .status.err { color: var(--err); }
+    a.oauth-link { display: block; margin-top: 8px; padding: 10px 12px; border-radius: 8px; background: var(--ok); color: #0b1911; text-align: center; text-decoration: none; font-weight: 700; font-size: 14px; }
+    code { background: #0b0e14; padding: 1px 5px; border-radius: 4px; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <div class="nav" style="margin-bottom:12px;">
+        <a href="/">Send to Gemini</a>
+        <a href="/setup" class="active">Setup &amp; Health</a>
+      </div>
+      <h1>Bridger Guided Setup</h1>
+      <p class="sub">Check local status, connect Google Drive (<code>rclone</code>), configure Gmail wake-up notifications, and copy your Cloud AI prompt.</p>
+      <div class="row">
+        <button type="button" id="refresh-btn" class="btn">Refresh Status</button>
+        <button type="button" id="doctor-btn" class="btn btn-primary">Run Full Doctor Check</button>
+      </div>
+      <div id="checks-list"></div>
+      <div id="doctor-msg" class="status"></div>
+    </div>
+
+    <div class="card">
+      <h2>1. Default CLI &amp; Reply Mode</h2>
+      <label for="agent-bin">Local Agentic CLI (<code>AGENT_BIN</code>)</label>
+      <select id="agent-bin">
+        <option value="agy">Antigravity / AntiGem UI (agy)</option>
+        <option value="claude">Claude Code (claude)</option>
+        <option value="codex">Codex CLI (codex)</option>
+        <option value="opencode">OpenCode (opencode)</option>
+      </select>
+      <label for="reply-mode">Reply Mode (<code>REPLY_MODE</code>)</label>
+      <select id="reply-mode">
+        <option value="email">Email (Recommended — fastest 1-line Gmail wake-up ping)</option>
+        <option value="both">Both (Gmail wake-up ping + Drive outbox)</option>
+        <option value="drive">Drive only (Zero Gmail setup fallback)</option>
+      </select>
+      <label for="email-format">Email Format</label>
+      <select id="email-format">
+        <option value="minimal">Minimal (1-line Drive pointer — lowest token usage)</option>
+        <option value="verbose">Verbose (25-line output preview)</option>
+      </select>
+      <button type="button" id="save-cfg-btn" class="btn btn-primary">Save Preferences</button>
+      <div id="cfg-msg" class="status"></div>
+    </div>
+
+    <div class="card">
+      <h2>2. Connect Google Drive (<code>rclone gdrive:</code>)</h2>
+      <div class="note">
+        <strong>Note for AntiGem users:</strong> AntiGem's Marketplace <em>Google Drive</em> plugin is separate from Bridger. Bridger's background watcher uses <code>rclone</code> so your phone works even when the chat tab is closed.
+      </div>
+      <div class="warnbox">
+        <strong>What to expect on Google's screen:</strong><br/>
+        • If Google says <em>"rclone already has some access"</em>, that's normal if you used rclone before (tap <strong>Continue</strong>, or manage access at <code>myaccount.google.com/connections</code>).<br/>
+        • If using your own Cloud project, Google may say <em>"Google hasn't verified this app"</em> — tap <strong>Continue</strong>.
+      </div>
+      <button type="button" id="drive-start-btn" class="btn btn-primary">Start Google Drive Sign-In</button>
+      <div id="drive-auth-box"></div>
+
+      <details>
+        <summary>Got <code>Error 403: rate_limit_exceeded</code>? Use your own Google Cloud Client ID</summary>
+        <p class="sub" style="margin-top:8px;">
+          <code>rclone</code>'s shared Google app occasionally hits Google's global sign-in limit (switching Gmail accounts will not bypass it). Create a free <strong>Desktop app</strong> OAuth Client in Google Cloud Console:
+          <br/>1. Enable <strong>Google Drive API</strong> (<code>console.cloud.google.com/apis/library/drive.googleapis.com</code>)
+          <br/>2. Set up <strong>Google Auth Platform</strong> (External) &amp; add your Gmail under <strong>Audience → Test users</strong>
+          <br/>3. Create a <strong>Desktop app</strong> client (<code>console.cloud.google.com/auth/clients</code>) and paste the credentials or downloaded JSON below:
+        </p>
+        <label for="oauth-cid">Client ID</label>
+        <input id="oauth-cid" type="text" placeholder="1234567890-xxx.apps.googleusercontent.com" />
+        <label for="oauth-csec">Client Secret</label>
+        <input id="oauth-csec" type="password" placeholder="GOCSPX-..." />
+        <label for="oauth-json">Or paste downloaded Google Cloud OAuth JSON</label>
+        <textarea id="oauth-json" placeholder='{"installed":{"client_id":"...","client_secret":"..."}}'></textarea>
+        <button type="button" id="drive-custom-btn" class="btn">Connect Drive with Personal Client ID</button>
+      </details>
+      <div id="drive-msg" class="status"></div>
+    </div>
+
+    <div class="card">
+      <h2>3. Gmail Wake-Up Notifications (Recommended)</h2>
+      <p class="sub">
+        1. Ensure <strong>2-Step Verification</strong> is on in your Google Account.<br/>
+        2. Open <code>https://myaccount.google.com/apppasswords</code> and create an App Password named <strong>Bridger</strong>.<br/>
+        3. Enter your Gmail and 16-character App Password below:
+      </p>
+      <label for="gmail-addr">Gmail Address</label>
+      <input id="gmail-addr" type="email" placeholder="you@gmail.com" />
+      <label for="gmail-pass">16-Character Google App Password</label>
+      <input id="gmail-pass" type="password" placeholder="xxxx xxxx xxxx xxxx" />
+      <label class="row" style="gap:8px;margin-top:10px;color:var(--text);">
+        <input id="gmail-send-test" type="checkbox" style="width:auto;" />
+        <span>Also send a real 1-line test email to my inbox</span>
+      </label>
+      <button type="button" id="gmail-save-btn" class="btn btn-primary">Save &amp; Verify Gmail Login</button>
+      <div id="gmail-msg" class="status"></div>
+    </div>
+
+    <div class="card">
+      <h2>4. Autostart &amp; Cloud AI Setup Prompt</h2>
+      <button type="button" id="autostart-btn" class="btn">Install / Repair Autostart &amp; Watcher</button>
+      <div id="autostart-msg" class="status"></div>
+      <label for="cloud-prompt">Paste this into Gemini, Claude, or ChatGPT (same Google account)</label>
+      <textarea id="cloud-prompt" readonly></textarea>
+      <button type="button" id="copy-prompt-btn" class="btn">Copy Cloud Setup Prompt</button>
+      <div id="copy-msg" class="status"></div>
+    </div>
+  </div>
+
+  <script>
+    const checksEl = document.getElementById("checks-list");
+    const doctorMsg = document.getElementById("doctor-msg");
+    const agentSel = document.getElementById("agent-bin");
+    const replySel = document.getElementById("reply-mode");
+    const fmtSel = document.getElementById("email-format");
+    const cfgMsg = document.getElementById("cfg-msg");
+    const driveBox = document.getElementById("drive-auth-box");
+    const driveMsg = document.getElementById("drive-msg");
+    const gmailAddr = document.getElementById("gmail-addr");
+    const gmailPass = document.getElementById("gmail-pass");
+    const gmailSendTest = document.getElementById("gmail-send-test");
+    const gmailMsg = document.getElementById("gmail-msg");
+    const autostartMsg = document.getElementById("autostart-msg");
+    const cloudPromptEl = document.getElementById("cloud-prompt");
+    const copyMsg = document.getElementById("copy-msg");
+    let drivePollTimer = null;
+
+    function esc(s) {
+      return String(s || "").replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+    }
+
+    async function loadStatus(fresh = false) {
+      doctorMsg.className = "status";
+      doctorMsg.textContent = fresh ? "Running full live checks (Drive + Gmail SMTP)..." : "Loading status...";
+      try {
+        const res = await fetch("/api/setup/status" + (fresh ? "?fresh=1" : ""));
+        const data = await res.json();
+        if (!data.ok) {
+          doctorMsg.className = "status err";
+          doctorMsg.textContent = data.error || "Failed to load status.";
+          return;
+        }
+        const cfg = data.config || {};
+        if (cfg.agent_bin) agentSel.value = cfg.agent_bin;
+        if (cfg.reply_mode) replySel.value = cfg.reply_mode;
+        if (cfg.email_format) fmtSel.value = cfg.email_format;
+        if (cfg.gmail_address && !gmailAddr.value) gmailAddr.value = cfg.gmail_address;
+        if (data.cloud_prompts) cloudPromptEl.value = data.cloud_prompts.github;
+
+        checksEl.innerHTML = (data.checks || []).map(c => `
+          <div class="chk">
+            <div>
+              <div><strong>${esc(c.label)}</strong></div>
+              <div class="detail">${esc(c.detail)}</div>
+              ${c.fix_hint ? `<div class="hint">Fix: ${esc(c.fix_hint)}</div>` : ""}
+            </div>
+            <span class="badge ${esc(c.status)}">${esc(c.status)}</span>
+          </div>
+        `).join("");
+
+        doctorMsg.className = data.ready_for_cloud ? "status ok" : "status";
+        doctorMsg.textContent = data.ready_for_cloud
+          ? "Ready! Paste the Cloud Setup Prompt in Step 4 into Gemini, Claude, or ChatGPT."
+          : "Complete any WARN/FAIL items below, then run Full Doctor Check.";
+      } catch (err) {
+        doctorMsg.className = "status err";
+        doctorMsg.textContent = "Request failed: " + err;
+      }
+    }
+
+    document.getElementById("refresh-btn").addEventListener("click", () => loadStatus(false));
+    document.getElementById("doctor-btn").addEventListener("click", () => loadStatus(true));
+
+    document.getElementById("save-cfg-btn").addEventListener("click", async () => {
+      cfgMsg.className = "status";
+      cfgMsg.textContent = "Saving...";
+      try {
+        const res = await fetch("/api/setup/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            agent_bin: agentSel.value,
+            reply_mode: replySel.value,
+            email_format: fmtSel.value,
+          }),
+        });
+        const data = await res.json();
+        cfgMsg.className = data.ok ? "status ok" : "status err";
+        cfgMsg.textContent = data.ok ? "Preferences saved to .env." : (data.error || "Save failed.");
+        if (data.ok) loadStatus(false);
+      } catch (err) {
+        cfgMsg.className = "status err";
+        cfgMsg.textContent = "Request failed: " + err;
+      }
+    });
+
+    async function startDriveAuth(custom) {
+      driveMsg.className = "status";
+      driveMsg.textContent = "Starting rclone authorization...";
+      driveBox.innerHTML = "";
+      if (drivePollTimer) clearInterval(drivePollTimer);
+      const body = custom ? {
+        client_id: document.getElementById("oauth-cid").value.trim(),
+        client_secret: document.getElementById("oauth-csec").value.trim(),
+        client_json: document.getElementById("oauth-json").value.trim(),
+      } : {};
+      try {
+        const res = await fetch("/api/setup/drive/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        });
+        const data = await res.json();
+        if (!data.ok) {
+          driveMsg.className = "status err";
+          driveMsg.textContent = data.error || "Could not start Drive auth.";
+          return;
+        }
+        renderDriveState(data);
+        drivePollTimer = setInterval(pollDriveAuth, 1500);
+      } catch (err) {
+        driveMsg.className = "status err";
+        driveMsg.textContent = "Request failed: " + err;
+      }
+    }
+
+    function renderDriveState(s) {
+      if (s.auth_url && s.status !== "done") {
+        driveBox.innerHTML = `<a class="oauth-link" href="${esc(s.auth_url)}" target="_blank" rel="noopener">Open Google Drive Sign-In</a>`;
+      }
+      if (s.status === "waiting_auth") {
+        driveMsg.className = "status";
+        driveMsg.textContent = "Waiting for you to approve Google Drive access in the browser...";
+      } else if (s.status === "creating_folders") {
+        driveMsg.className = "status";
+        driveMsg.textContent = "Token received! Creating AntiGem_Bridge folders on Google Drive...";
+      } else if (s.status === "done") {
+        driveBox.innerHTML = "";
+        driveMsg.className = "status ok";
+        driveMsg.textContent = "Google Drive connected and AntiGem_Bridge folders created!";
+        if (drivePollTimer) { clearInterval(drivePollTimer); drivePollTimer = null; }
+        loadStatus(true);
+      } else if (s.status === "error") {
+        driveMsg.className = "status err";
+        driveMsg.textContent = "Drive auth error: " + (s.error || "Unknown error");
+        if (drivePollTimer) { clearInterval(drivePollTimer); drivePollTimer = null; }
+      }
+    }
+
+    async function pollDriveAuth() {
+      try {
+        const res = await fetch("/api/setup/drive/status");
+        const data = await res.json();
+        if (data.ok) renderDriveState(data);
+      } catch (_) {}
+    }
+
+    document.getElementById("drive-start-btn").addEventListener("click", () => startDriveAuth(false));
+    document.getElementById("drive-custom-btn").addEventListener("click", () => startDriveAuth(true));
+
+    document.getElementById("gmail-save-btn").addEventListener("click", async () => {
+      gmailMsg.className = "status";
+      gmailMsg.textContent = "Saving and testing Gmail SMTP login...";
+      try {
+        const res = await fetch("/api/setup/gmail", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            email: gmailAddr.value.trim(),
+            app_password: gmailPass.value.trim(),
+            reply_mode: replySel.value,
+            verify: true,
+            send_test: gmailSendTest.checked,
+          }),
+        });
+        const data = await res.json();
+        if (data.ok) {
+          gmailMsg.className = "status ok";
+          gmailMsg.textContent = gmailSendTest.checked
+            ? "Gmail verified and test email sent!"
+            : "Gmail SMTP login verified!";
+          gmailPass.value = "";
+          loadStatus(false);
+        } else {
+          gmailMsg.className = "status err";
+          gmailMsg.textContent = data.error || "Gmail verification failed.";
+        }
+      } catch (err) {
+        gmailMsg.className = "status err";
+        gmailMsg.textContent = "Request failed: " + err;
+      }
+    });
+
+    document.getElementById("autostart-btn").addEventListener("click", async () => {
+      autostartMsg.className = "status";
+      autostartMsg.textContent = "Installing autostart hooks...";
+      try {
+        const res = await fetch("/api/setup/autostart", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        });
+        const data = await res.json();
+        autostartMsg.className = data.ok ? "status ok" : "status err";
+        autostartMsg.textContent = data.ok ? "Autostart hooks installed!" : (data.error || "Failed.");
+        loadStatus(false);
+      } catch (err) {
+        autostartMsg.className = "status err";
+        autostartMsg.textContent = "Request failed: " + err;
+      }
+    });
+
+    document.getElementById("copy-prompt-btn").addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(cloudPromptEl.value);
+        copyMsg.className = "status ok";
+        copyMsg.textContent = "Copied! Paste it into Gemini, Claude, or ChatGPT.";
+      } catch (_) {
+        cloudPromptEl.select();
+        document.execCommand("copy");
+        copyMsg.className = "status ok";
+        copyMsg.textContent = "Selected/copied prompt.";
+      }
+    });
+
+    loadStatus(false);
+  </script>
+</body>
+</html>
+"""
+
+
 def make_handler(backend: BridgerBackend) -> type[BaseHTTPRequestHandler]:
     class BridgerRequestHandler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -2050,6 +2537,21 @@ def make_handler(backend: BridgerBackend) -> type[BaseHTTPRequestHandler]:
                     self._send_html(200, SEND_TO_GEMINI_HTML)
                     return
 
+                if path == "/setup":
+                    self._send_html(200, SETUP_WIZARD_HTML)
+                    return
+
+                if path == "/api/setup/status":
+                    verify_smtp = qs.get("fresh", ["0"])[0] == "1" or qs.get("verify_smtp", ["0"])[0] == "1"
+                    code, data = backend.get_setup_status(fresh=fresh, verify_smtp=verify_smtp)
+                    self._send_json(code, data)
+                    return
+
+                if path == "/api/setup/drive/status":
+                    code, data = backend.get_drive_auth_status()
+                    self._send_json(code, data)
+                    return
+
                 if path == "/api/mcp-profile":
                     script = self.server.backend.bridge_dir / "bridger_mcp_profile.py" if hasattr(self.server, "backend") else (backend.bridge_dir / "bridger_mcp_profile.py")
                     probe = qs.get("audit", ["0"])[0] == "1"
@@ -2080,7 +2582,7 @@ def make_handler(backend: BridgerBackend) -> type[BaseHTTPRequestHandler]:
                         {
                             "ok": True,
                             "service": "bridger_ui_server",
-                            "version": "2.5.0",
+                            "version": "2.6.0",
                             "pid": os.getpid(),
                             "time_utc": _utc_iso(),
                         },
@@ -2176,6 +2678,31 @@ def make_handler(backend: BridgerBackend) -> type[BaseHTTPRequestHandler]:
                     self._send_json(code, data)
                     return
 
+                if path == "/api/setup/config":
+                    code, data = backend.update_setup_config(payload)
+                    self._send_json(code, data)
+                    return
+
+                if path == "/api/setup/drive/start":
+                    code, data = backend.start_drive_auth(payload)
+                    self._send_json(code, data)
+                    return
+
+                if path == "/api/setup/drive/cancel":
+                    code, data = backend.cancel_drive_auth()
+                    self._send_json(code, data)
+                    return
+
+                if path == "/api/setup/gmail":
+                    code, data = backend.save_gmail_setup(payload)
+                    self._send_json(code, data)
+                    return
+
+                if path == "/api/setup/autostart":
+                    code, data = backend.install_autostart_hooks()
+                    self._send_json(code, data)
+                    return
+
                 if path == "/api/mcp-profile":
                     script = backend.bridge_dir / "bridger_mcp_profile.py"
                     if not script.is_file():
@@ -2235,6 +2762,10 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+class ReusableThreadingHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     backend = BridgerBackend(
@@ -2244,7 +2775,7 @@ def main(argv: list[str] | None = None) -> int:
         rclone_remote=args.remote,
         drive_bridge_dir=args.drive_dir,
     )
-    server = ThreadingHTTPServer((args.host, args.port), make_handler(backend))
+    server = ReusableThreadingHTTPServer((args.host, args.port), make_handler(backend))
     sys.stderr.write(f"[bridger_ui_server] Listening on http://{args.host}:{args.port} (bridge_dir={backend.bridge_dir})\n")
     try:
         server.serve_forever()

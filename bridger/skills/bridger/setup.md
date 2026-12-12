@@ -10,7 +10,7 @@ rclone config
 
 Sign in with the **same Google account** connected to your cloud AI (Gemini, Claude, or ChatGPT).
 
-> **Browser MCP tip:** The `rclone config` OAuth sign-in (and optional Gmail App Password creation in `setup-gmail.md`) are the only browser steps. If your local agent has a **Browser MCP** (such as AntiGem's built-in Browser MCP, Playwright MCP, or Chrome DevTools MCP), pasting the repo lets it automate both browser flows, pausing only for password/2FA.
+> **Browser MCP & 403 Tip:** The `rclone` OAuth sign-in (and optional Gmail App Password creation in `setup-gmail.md`) are the only browser steps. Use `python3 ~/.antigem_bridge/bridger_setup.py auth-drive` (or `http://127.0.0.1:8788/setup`) instead of interactive `rclone config`. If Google shows `Error 403: rate_limit_exceeded`, do not retry across other Gmail accounts—pass your own Google Cloud Desktop app Client ID (`--client-id ... --client-secret ...` or `--client-json ...`). Note that AntiGem's Marketplace `gdrive` plugin is separate from `rclone`.
 
 Create the Drive folder structure:
 
@@ -94,8 +94,11 @@ chmod +x ~/.antigem_bridge/bridger_autostart.sh ~/.antigem_bridge/install_autost
 
 To temporarily disable auto-start without uninstalling, set `BRIDGER_AUTOSTART=0` in `~/.antigem_bridge/.env` (or run `~/.antigem_bridge/install_autostart.sh --uninstall`).
 
-Verify the Bridger Mini App UI server is healthy:
+Verify the Bridger Mini App UI, Setup Wizard, and full 8-layer health check:
 
 ```bash
 curl -fsS http://127.0.0.1:8788/api/health
+python3 ~/.antigem_bridge/bridger_setup.py doctor --verify-smtp
+# Or open the visual Setup & Health Wizard in your browser:
+# http://127.0.0.1:8788/setup
 ```
