@@ -117,7 +117,13 @@ def find_repo_root(start: Path | None = None) -> Path | None:
     if start is not None:
         candidates.extend([start, *start.parents])
     here = Path(__file__).resolve()
-    candidates.extend([here.parent, *here.parents])
+    candidates.extend([
+        here.parent,
+        here.parent / "cloud-setup",
+        here.parent.parent / "cloud-setup",
+        DEFAULT_BRIDGE_DIR / "cloud-setup",
+        *here.parents,
+    ])
     candidates.extend([Path.cwd(), *Path.cwd().parents, Path.home() / "projects" / "bridger"])
 
     seen: set[Path] = set()
@@ -433,6 +439,13 @@ def install_local(
                 os.chmod(dest, 0o755)
             copied.append(item.name)
 
+    cloud_setup_src = src.parent / "cloud-setup"
+    if cloud_setup_src.is_dir():
+        cloud_setup_dst = bridge_dir / "cloud-setup"
+        if cloud_setup_src.resolve() != cloud_setup_dst.resolve():
+            shutil.copytree(cloud_setup_src, cloud_setup_dst, dirs_exist_ok=True)
+            copied.append("cloud-setup/")
+
     env_path = bridge_dir / ".env"
     example_path = bridge_dir / ".env.example"
     agent_clean = (agent_bin or "agy").strip().lower()
@@ -599,7 +612,7 @@ def run_doctor(
                 if (watcher_ok and env_ok)
                 else f"Missing files in {bridge_dir}"
             ),
-            "fix_hint": "python3 bridger/skills/bridger/scripts/bridger_setup.py install"
+            "fix_hint": "python3 ~/extensions/bridger/skills/bridger/scripts/bridger_setup.py install"
             if not (watcher_ok and env_ok)
             else (f"chmod 600 {env_path}" if not perms_ok else ""),
         }

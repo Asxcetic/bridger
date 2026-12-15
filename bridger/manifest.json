@@ -4,6 +4,5 @@
   "id": "bridger",
   "manifest_version": 3,
   "name": "Bridger",
-  "skills": "skills",
-  "version": "2.6.0"
+  "version": "2.6.1"
 }

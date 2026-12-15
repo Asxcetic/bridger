@@ -5,7 +5,7 @@
       "path": "bridger",
       "id": "bridger",
       "name": "Bridger",
-      "version": "2.6.0",
+      "version": "2.6.1",
       "description": "Turn any Drive-connected cloud chatbot (Gemini, Claude, ChatGPT) into a local Hermes/OpenClaw-style agent—connects cloud AI to agentic CLIs (Antigravity, Claude Code, Codex, OpenCode, AntiGem) with toggleable Drive/Email replies, shared BOARD.json state, and no VPS or webhooks.",
       "icon": "icon.svg"
     }

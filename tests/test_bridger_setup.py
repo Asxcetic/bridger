@@ -190,9 +190,24 @@ class TestSetupWizardServer(unittest.TestCase):
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
                     urllib.request.urlopen(bad_req, timeout=5)
                 self.assertEqual(ctx.exception.code, 400)
+                ctx.exception.close()
             finally:
                 server.shutdown()
                 server.server_close()
+
+    def test_cloud_setup_bundle_fallback_and_manifest_parity(self):
+        repo_root = Path(__file__).resolve().parents[1]
+        manifest = json.loads((repo_root / "bridger" / "manifest.json").read_text(encoding="utf-8"))
+        index = json.loads((repo_root / "antigem-plugins.json").read_text(encoding="utf-8"))
+        plugin_entry = next(p for p in index["plugins"] if p["id"] == "bridger")
+        self.assertEqual(manifest["id"], "bridger")
+        self.assertEqual(manifest["manifest_version"], 3)
+        self.assertEqual(manifest["version"], plugin_entry["version"])
+        self.assertTrue((repo_root / "bridger" / "skills" / "bridger" / "cloud-setup" / "SETUP_CLOUD.md").is_file())
+        self.assertTrue((repo_root / "bridger" / "skills" / "bridger" / "cloud-setup" / "cloud-skills").is_dir())
+        found = bridger_setup.find_repo_root(repo_root / "bridger" / "skills" / "bridger" / "cloud-setup")
+        self.assertIsNotNone(found)
+        self.assertTrue((found / "SETUP_CLOUD.md").is_file())
 
 
 if __name__ == "__main__":
