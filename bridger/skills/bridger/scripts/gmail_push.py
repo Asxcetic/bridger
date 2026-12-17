@@ -209,11 +209,46 @@ def resolve_body(body: str | None, body_file: str | None) -> str:
     return ""
 
 
-def verify_gmail_login(address: str, app_password: str) -> None:
-    """Verify Gmail SMTP SSL authentication without sending a message."""
+SMTP_STARTTLS_PORT = 587
+
+
+def _smtp_execute(address: str, app_password: str, action) -> None:
+    """Try Gmail SMTP over SSL (465) and fall back to STARTTLS (587) on connection errors."""
     clean_password = (app_password or "").replace(" ", "").strip()
-    with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=30) as server:
-        server.login(address, clean_password)
+    pref_port = os.environ.get("GMAIL_SMTP_PORT", "").strip()
+    attempts = (
+        [("starttls", SMTP_STARTTLS_PORT), ("ssl", SMTP_PORT)]
+        if pref_port == "587"
+        else [("ssl", SMTP_PORT), ("starttls", SMTP_STARTTLS_PORT)]
+    )
+    last_exc: Exception | None = None
+    for mode, port in attempts:
+        try:
+            if mode == "ssl":
+                with smtplib.SMTP_SSL(SMTP_HOST, port, timeout=30) as server:
+                    server.login(address, clean_password)
+                    action(server)
+                    return
+            else:
+                with smtplib.SMTP(SMTP_HOST, port, timeout=30) as server:
+                    server.ehlo()
+                    server.starttls()
+                    server.ehlo()
+                    server.login(address, clean_password)
+                    action(server)
+                    return
+        except smtplib.SMTPAuthenticationError:
+            raise
+        except (smtplib.SMTPException, OSError) as exc:
+            last_exc = exc
+            continue
+    if last_exc is not None:
+        raise last_exc
+
+
+def verify_gmail_login(address: str, app_password: str) -> None:
+    """Verify Gmail SMTP authentication (465 SSL with 587 STARTTLS fallback)."""
+    _smtp_execute(address, app_password, lambda _server: None)
 
 
 def send_gmail(
@@ -223,18 +258,14 @@ def send_gmail(
     body: str,
     to_address: str | None = None,
 ) -> None:
-    """Send an email to to_address (defaulting to address) via Gmail SMTP SSL."""
+    """Send an email to to_address (defaulting to address) via Gmail SMTP (465 SSL -> 587 STARTTLS)."""
     recipient = (to_address or "").strip() or address
-    clean_password = (app_password or "").replace(" ", "").strip()
     msg = EmailMessage()
     msg["From"] = address
     msg["To"] = recipient
     msg["Subject"] = subject
     msg.set_content(body or "")
-
-    with smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=30) as server:
-        server.login(address, clean_password)
-        server.send_message(msg)
+    _smtp_execute(address, app_password, lambda server: server.send_message(msg))
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
