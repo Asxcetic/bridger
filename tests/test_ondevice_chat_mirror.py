@@ -140,5 +140,38 @@ class TestOnDeviceChatMirror(unittest.TestCase):
         self.assertIn("App-open auto-restart disabled", proc.stderr)
 
 
+
+    def test_default_single_chat_per_gemini_chat(self):
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("BRIDGER_LOCAL_SUBAGENT_CHATS", None)
+            p1, c1 = self.mod.mirror_to_local_chat(
+                task="task_one.md",
+                mode="bash",
+                exit_code="0",
+                inp="echo 1",
+                out="1",
+                project="bridger",
+                workdir="/tmp/bridger",
+                chat_slug="single-thread",
+            )
+            p2, c2 = self.mod.mirror_to_local_chat(
+                task="task_two.md",
+                mode="bash",
+                exit_code="0",
+                inp="echo 2",
+                out="2",
+                project="bridger",
+                workdir="/tmp/bridger",
+                chat_slug="single-thread",
+            )
+        self.assertEqual(p1, p2)
+        self.assertIsNone(c1)
+        self.assertIsNone(c2)
+        self.assertEqual(len(list(self.local_chats.glob("*.json"))), 1)
+        doc = json.loads(Path(p1).read_text(encoding="utf-8"))
+        self.assertEqual(doc["title"], "Single Thread")
+        self.assertEqual(len(doc["messages"]), 4)
+
+
 if __name__ == "__main__":
     unittest.main()

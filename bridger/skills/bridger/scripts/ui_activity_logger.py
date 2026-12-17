@@ -296,13 +296,16 @@ def mirror_to_local_chat(
         except Exception:
             parent_doc = {}
 
+    subagent_on = os.environ.get("BRIDGER_LOCAL_SUBAGENT_CHATS", "0").strip().lower() not in ("0", "false", "no", "off")
+    p_inp = inp if subagent_on else (full_inp if full_inp is not None else inp)
+    p_out = out if subagent_on else (full_out if full_out is not None else out)
     parent_messages = list(parent_doc.get("messages") or [])
     parent_user_parts = [f"**{subagent_role}** (`{proj_label}`)"]
-    if inp:
-        parent_user_parts.append(f"\n```\n{inp}\n```")
+    if p_inp:
+        parent_user_parts.append(f"\n```\n{p_inp}\n```")
     parent_asst_parts = [f"**Status:** `{status_word}` (`mode={mode}`, `task={task}`)"]
-    if out:
-        parent_asst_parts.append(f"\n```\n{out}\n```")
+    if p_out:
+        parent_asst_parts.append(f"\n```\n{p_out}\n```")
     else:
         parent_asst_parts.append("\n_(no stdout/stderr output)_")
 
@@ -351,7 +354,7 @@ def mirror_to_local_chat(
 
     # 2. Nested child subagent/command chat under the Gemini chat parent
     child_path_str: str | None = None
-    subagent_enabled = os.environ.get("BRIDGER_LOCAL_SUBAGENT_CHATS", "1").strip().lower()
+    subagent_enabled = os.environ.get("BRIDGER_LOCAL_SUBAGENT_CHATS", "0").strip().lower()
     if subagent_enabled not in ("0", "false", "no", "off"):
         safe_stem = _sanitize_id(stem, fallback="run")[:48]
         child_id = f"bridger_run_{safe_slug}_{safe_stem}_{now_ms}"
