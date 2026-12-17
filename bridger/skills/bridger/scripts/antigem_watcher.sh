@@ -63,6 +63,9 @@ _load_env_defaults() {
       BRIDGER_ALL_AGENTS_IN_UI) if [[ -z "${BRIDGER_ALL_AGENTS_IN_UI:-}" ]]; then BRIDGER_ALL_AGENTS_IN_UI="$val"; fi ;;
       BRIDGER_MIRROR_ZERO_TOKEN_CHATS) if [[ -z "${BRIDGER_MIRROR_ZERO_TOKEN_CHATS:-}" ]]; then BRIDGER_MIRROR_ZERO_TOKEN_CHATS="$val"; fi ;;
       BRIDGER_REUSE_PROJECT_CHAT) if [[ -z "${BRIDGER_REUSE_PROJECT_CHAT:-}" ]]; then BRIDGER_REUSE_PROJECT_CHAT="$val"; fi ;;
+      BASH_TASK_TIMEOUT) if [[ -z "${BASH_TASK_TIMEOUT:-}" ]]; then BASH_TASK_TIMEOUT="$val"; fi ;;
+      TASK_HEARTBEAT_SECS) if [[ -z "${TASK_HEARTBEAT_SECS:-}" ]]; then TASK_HEARTBEAT_SECS="$val"; fi ;;
+      WATCHER_ERROR_REPORT_SECS) if [[ -z "${WATCHER_ERROR_REPORT_SECS:-}" ]]; then WATCHER_ERROR_REPORT_SECS="$val"; fi ;;
     esac
   done < "$env_path"
 }
@@ -82,6 +85,14 @@ export RCLONE_REMOTE="$REMOTE_NAME"
 export DRIVE_BRIDGE_DIR="$BRIDGE_ROOT"
 export BRIDGER_REMOTE_ROOT
 export BRIDGER_REMOTE_PREFIX="$BRIDGER_REMOTE_ROOT"
+export GIT_TERMINAL_PROMPT="${GIT_TERMINAL_PROMPT:-0}"
+export GCM_INTERACTIVE="${GCM_INTERACTIVE:-never}"
+BASH_TASK_TIMEOUT="${BASH_TASK_TIMEOUT:-600}"
+TASK_HEARTBEAT_SECS="${TASK_HEARTBEAT_SECS:-180}"
+WATCHER_ERROR_REPORT_SECS="${WATCHER_ERROR_REPORT_SECS:-1800}"
+[[ "$BASH_TASK_TIMEOUT" =~ ^[0-9]+$ ]] || BASH_TASK_TIMEOUT=600
+[[ "$TASK_HEARTBEAT_SECS" =~ ^[0-9]+$ ]] || TASK_HEARTBEAT_SECS=180
+[[ "$WATCHER_ERROR_REPORT_SECS" =~ ^[0-9]+$ ]] || WATCHER_ERROR_REPORT_SECS=1800
 POLL_INTERVAL="${POLL_INTERVAL:-10}"
 WORKSPACE_DIR="${WORKSPACE_DIR:-$HOME}"
 
@@ -426,10 +437,20 @@ PY
   fi
 
   local rc=0
-  (
-    cd "$task_workdir" || exit $?
-    bash -euo pipefail "$unwrapped_tmp"
-  ) 2>&1 || rc=$?
+  if [[ "${BASH_TASK_TIMEOUT:-0}" -gt 0 ]] && command -v timeout >/dev/null 2>&1; then
+    (
+      cd "$task_workdir" || exit $?
+      timeout --kill-after=10 "${BASH_TASK_TIMEOUT}" bash -euo pipefail "$unwrapped_tmp"
+    ) 2>&1 || rc=$?
+    if [[ "$rc" -eq 124 || "$rc" -eq 137 ]]; then
+      echo "[AntiGem Bridge] ERROR: Bash task timed out after ${BASH_TASK_TIMEOUT}s (workdir: $task_workdir)." >&2
+    fi
+  else
+    (
+      cd "$task_workdir" || exit $?
+      bash -euo pipefail "$unwrapped_tmp"
+    ) 2>&1 || rc=$?
+  fi
   rm -f "$unwrapped_tmp"
   return "$rc"
 }
@@ -539,6 +560,75 @@ _has_agent_output() {
   return 1
 }
 
+_notify_watcher_error() {
+  local summary_text="$1"
+  [[ "$ALERT_ON_ERROR" == "1" ]] || return 0
+  [[ -f "$GMAIL_PUSH" ]] || return 0
+  local body_tmp
+  body_tmp="$(mktemp)"
+  {
+    echo "status=WATCHER_ERROR | remote=${BRIDGER_REMOTE_ROOT} | host=$(hostname 2>/dev/null || echo device)"
+    echo ""
+    printf '%s\n' "$summary_text"
+    if [[ -f "$LOCAL_DIR/watcher_heartbeat.json" ]]; then
+      echo ""
+      echo "Heartbeat:"
+      cat "$LOCAL_DIR/watcher_heartbeat.json" 2>/dev/null || true
+    fi
+  } > "$body_tmp"
+  python3 "$GMAIL_PUSH"     --tag "AntiGem-Alert"     --subject-suffix "watcher-health-alert"     --body-file "$body_tmp"     --env-file "$ENV_FILE" >/dev/null 2>&1 || true
+  rm -f "$body_tmp"
+}
+
+_start_task_watchdog() {
+  local base_name="$1"
+  local task_mode="$2"
+  local task_project="$3"
+  local task_workdir="$4"
+  local task_chat="$5"
+  local task_to_email="$6"
+  local interval="${TASK_HEARTBEAT_SECS:-180}"
+  [[ "$interval" -gt 0 ]] || return 0
+
+  (
+    local elapsed=0
+    local status_file="${base_name%.*}_status.md"
+    local status_tmp=""
+    while true; do
+      sleep "$interval"
+      elapsed=$((elapsed + interval))
+      local now_utc
+      now_utc="$(date -u +"%Y-%m-%dT%H:%M:%SZ")"
+      status_tmp="$(mktemp)"
+      printf 'status=STILL_RUNNING | elapsed=%ss | task=%s | mode=%s | project=%s | workdir=%s | updated=%s\n'         "$elapsed" "$base_name" "$task_mode" "$task_project" "$task_workdir" "$now_utc" > "$status_tmp"
+      rclone copyto "$status_tmp" "${BRIDGER_REMOTE_ROOT}running/$status_file" --quiet 2>/dev/null || true
+      if [[ "$ALERT_ON_ERROR" == "1" && -f "$GMAIL_PUSH" ]]; then
+        local g_args=(
+          --tag "AntiGem-Alert"
+          --subject-suffix "$base_name (running ${elapsed}s)"
+          --body-file "$status_tmp"
+          --env-file "$ENV_FILE"
+        )
+        [[ -n "$task_chat" ]] && g_args+=(--chat "$task_chat")
+        [[ -n "$task_to_email" ]] && g_args+=(--to "$task_to_email")
+        python3 "$GMAIL_PUSH" "${g_args[@]}" >/dev/null 2>&1 || true
+      fi
+      rm -f "$status_tmp"
+    done
+  ) &
+  TASK_WATCHDOG_PID="$!"
+}
+
+_stop_task_watchdog() {
+  local base_name="$1"
+  if [[ -n "${TASK_WATCHDOG_PID:-}" ]]; then
+    kill "$TASK_WATCHDOG_PID" 2>/dev/null || true
+    wait "$TASK_WATCHDOG_PID" 2>/dev/null || true
+    TASK_WATCHDOG_PID=""
+  fi
+  rclone deletefile "${BRIDGER_REMOTE_ROOT}running/${base_name%.*}_status.md" --quiet 2>/dev/null || true
+}
+
 notify_task_email() {
   local push_rc=0
   local base_name="$1"
@@ -583,7 +673,17 @@ notify_task_email() {
     [[ -n "$proj_slug" ]] || proj_slug="default"
     task_stem="${base_name%.*}"
     if [[ "$EMAIL_FORMAT" == "minimal" ]]; then
-      printf 'exit=%s | task=%s | outbox=outbox/%s | board=workspaces/%s/BOARD.json | receipt=workspaces/%s/runs/%s.json\n'         "$exit_code" "$base_name" "$outbox_file" "$proj_slug" "$proj_slug" "$task_stem" > "$summary_tmp"
+      local err_snip=""
+      if [[ "$exit_code" -ne 0 ]]; then
+        err_snip="$(printf '%s\n' "$output" | grep -m1 -E '(ERROR|error:|fatal:|Traceback|timed out|FAIL|Diagnostic:)' || printf '%s\n' "$output" | grep -m1 -v '^[[:space:]]*$' || true)"
+        err_snip="$(printf '%s' "$err_snip" | tr '\r\n' ' ' | sed -E 's/[[:space:]]+/ /g; s/^ //; s/ $//')"
+        err_snip="${err_snip:0:180}"
+      fi
+      if [[ -n "$err_snip" ]]; then
+        printf 'exit=%s | task=%s | outbox=outbox/%s | board=workspaces/%s/BOARD.json | receipt=workspaces/%s/runs/%s.json | err=%s\n'           "$exit_code" "$base_name" "$outbox_file" "$proj_slug" "$proj_slug" "$task_stem" "$err_snip" > "$summary_tmp"
+      else
+        printf 'exit=%s | task=%s | outbox=outbox/%s | board=workspaces/%s/BOARD.json | receipt=workspaces/%s/runs/%s.json\n'           "$exit_code" "$base_name" "$outbox_file" "$proj_slug" "$proj_slug" "$task_stem" > "$summary_tmp"
+      fi
     else
       local preview
       preview="$(printf '%s\n' "$output" | head -n 25)"
@@ -805,8 +905,10 @@ process_task() {
 
   echo "[$stamp] Picked up task: $base_name (mode: $task_mode, agent: $display_agent, project: ${TASK_PROJECT:-$DEFAULT_BRIDGE_PROJECT}, notify: $task_notify, chat: ${task_chat:-none}, hop: ${task_hop:-none}, batch: ${task_batch_id:-none}, slot: $(basename "$slot_dir"))"
 
-  # Mark as running on Drive
+  # Mark as running on Drive and start periodic stall/progress watchdog
   rclone copyto "$slot_file" "${BRIDGER_REMOTE_ROOT}running/$base_name" --quiet || true
+  TASK_WATCHDOG_PID=""
+  _start_task_watchdog "$base_name" "$task_mode" "${TASK_PROJECT:-$DEFAULT_BRIDGE_PROJECT}" "$task_workdir" "$task_chat" "$task_to_email"
 
   set +e
   case "$task_mode" in
@@ -954,6 +1056,7 @@ process_task() {
       ;;
   esac
   set -e
+  _stop_task_watchdog "$base_name"
   rm -f "$prompt_tmp"
   output="$(_ensure_nonzero_output "$exit_code" "$output" "$base_name" "$task_mode" "$task_workdir")"
 
@@ -1143,6 +1246,7 @@ if [[ "${ANTIGEM_WATCHER_SOURCE_ONLY:-0}" != "1" ]]; then
   _START_ENV_FP="$(_file_fingerprint "$ENV_FILE")"
   _LAST_RCLONE_ERR=""
   _LAST_RCLONE_ERR_LOG_EPOCH=0
+  _LAST_WATCHER_ERR_EMAIL_EPOCH=0
 
   poll_cycle=0
   last_archive_epoch=0
@@ -1177,6 +1281,13 @@ if [[ "${ANTIGEM_WATCHER_SOURCE_ONLY:-0}" != "1" ]]; then
       if (( now_epoch - _LAST_RCLONE_ERR_LOG_EPOCH >= 60 )); then
         echo "[AntiGem Bridge] Warning: rclone move ${BRIDGER_REMOTE_ROOT}inbox failed: ${_LAST_RCLONE_ERR}" >&2
         _LAST_RCLONE_ERR_LOG_EPOCH="$now_epoch"
+      fi
+      # Periodically email Gemini on persistent non-403-delete watcher errors
+      if [[ "$WATCHER_ERROR_REPORT_SECS" -gt 0 ]] && [[ "$_LAST_RCLONE_ERR" != *"insufficientFilePermissions"* ]]; then
+        if (( now_epoch - _LAST_WATCHER_ERR_EMAIL_EPOCH >= WATCHER_ERROR_REPORT_SECS )); then
+          _notify_watcher_error "rclone move ${BRIDGER_REMOTE_ROOT}inbox failed: ${_LAST_RCLONE_ERR}"
+          _LAST_WATCHER_ERR_EMAIL_EPOCH="$now_epoch"
+        fi
       fi
     fi
     _write_heartbeat "$poll_cycle" "$_LAST_RCLONE_ERR"

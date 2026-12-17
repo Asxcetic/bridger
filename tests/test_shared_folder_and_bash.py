@@ -418,3 +418,66 @@ class TestAntiFragilityHardening(unittest.TestCase):
                     os.kill(pid, 15)
                 except OSError:
                     pass
+
+    def test_git_noninteractive_and_bash_task_timeout(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env_file = tmp_path / ".env"
+            env_file.write_text("BASH_TASK_TIMEOUT=1\n", encoding="utf-8")
+            script_file = tmp_path / "hang.sh"
+            script_file.write_text('echo "PROMPT=$GIT_TERMINAL_PROMPT"\nsleep 5\n', encoding="utf-8")
+            env = os.environ.copy()
+            env.pop("BASH_TASK_TIMEOUT", None)
+            env.pop("GIT_TERMINAL_PROMPT", None)
+            env["LOCAL_BRIDGE_DIR"] = str(tmp_path)
+            env["BRIDGE_ENV_FILE"] = str(env_file)
+            env["ANTIGEM_WATCHER_SOURCE_ONLY"] = "1"
+            cmd = (
+                f'source "{WATCHER_SH}"\n'
+                'set +e\n'
+                f'out="$(run_bash "{script_file}" "{tmp}" 2>&1)"\n'
+                'rc=$?\n'
+                'printf "RC=%s\\n%s\\n" "$rc" "$out"\n'
+            )
+            proc = subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn("RC=124", proc.stdout)
+            self.assertIn("PROMPT=0", proc.stdout)
+            self.assertIn("Bash task timed out after 1s", proc.stdout)
+
+    def test_task_watchdog_sends_periodic_stall_alert(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env_file = tmp_path / ".env"
+            env_file.write_text("TASK_HEARTBEAT_SECS=1\nALERT_ON_ERROR=1\n", encoding="utf-8")
+            capture_file = tmp_path / "alert_capture.txt"
+            fake_gmail = tmp_path / "gmail_push.py"
+            fake_gmail.write_text(
+                "import sys\n"
+                "args = sys.argv[1:]\n"
+                "body_file = args[args.index('--body-file') + 1]\n"
+                "body = open(body_file, encoding='utf-8').read()\n"
+                f"with open({str(capture_file)!r}, 'a', encoding='utf-8') as f:\n"
+                "    f.write(' '.join(args) + '\\n' + body + '\\n')\n",
+                encoding="utf-8",
+            )
+            env = os.environ.copy()
+            env.pop("TASK_HEARTBEAT_SECS", None)
+            env["LOCAL_BRIDGE_DIR"] = str(tmp_path)
+            env["BRIDGE_ENV_FILE"] = str(env_file)
+            env["GMAIL_PUSH"] = str(fake_gmail)
+            env["ANTIGEM_WATCHER_SOURCE_ONLY"] = "1"
+            cmd = (
+                f'source "{WATCHER_SH}"\n'
+                'TASK_WATCHDOG_PID=""\n'
+                '_start_task_watchdog "task_slow.md" "bash" "bridger" "/tmp" "mychat" "u@example.com"\n'
+                'sleep 1.6\n'
+                '_stop_task_watchdog "task_slow.md"\n'
+            )
+            proc = subprocess.run(["bash", "-c", cmd], env=env, capture_output=True, text=True, timeout=15)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue(capture_file.is_file(), "Watchdog did not trigger gmail_push.py")
+            captured = capture_file.read_text(encoding="utf-8")
+            self.assertIn("--tag AntiGem-Alert", captured)
+            self.assertIn("status=STILL_RUNNING", captured)
+            self.assertIn("task=task_slow.md", captured)
