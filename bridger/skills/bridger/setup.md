@@ -72,7 +72,7 @@ Append the following rule to `~/.gemini/config/GEMINI.md` (for Antigravity `agy`
 Mirror the repository's generalized cloud skills and cloud setup entrypoint into Google Drive so any cloud AI (including ones that cannot browse GitHub directly) can self-configure from Drive:
 
 ```bash
-# Run from the root of the Saleem7x3/bridger repository
+# Run from the root of the asxcetic/bridger repository
 rclone copy ./cloud-skills gdrive:AntiGem_Bridge/bridger-setup/cloud-skills --quiet
 rclone copyto ./SETUP_CLOUD.md gdrive:AntiGem_Bridge/bridger-setup/SETUP_CLOUD.md --quiet
 

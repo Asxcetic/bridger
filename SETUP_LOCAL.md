@@ -1,6 +1,6 @@
 # Bridger — Local Self-Setup Entrypoint (`SETUP_LOCAL.md`)
 
-**Paste this file (or `https://github.com/Saleem7x3/bridger`) into your local agentic CLI (`agy` / AntiGem, `claude`, `codex`, or `opencode`), or run `./install.sh` directly.**
+**Paste this file (or `https://github.com/asxcetic/bridger`) into your local agentic CLI (`agy` / AntiGem, `claude`, `codex`, or `opencode`), or run `./install.sh` directly.**
 
 ---
 
@@ -88,7 +88,7 @@ python3 ~/.antigem_bridge/bridger_setup.py doctor --verify-smtp
 ```
 
 Confirm all checks pass (`Status: READY FOR CLOUD AI`), then tell the user:
-> *"Local Bridger setup is complete! Now open Gemini, Claude, or ChatGPT (signed into the same Google account) and paste `https://github.com/Saleem7x3/bridger/blob/main/SETUP_CLOUD.md` (or say: `Read AntiGem_Bridge/bridger-setup/SETUP_CLOUD.md from my Google Drive and set up Bridger`)."*
+> *"Local Bridger setup is complete! Now open Gemini, Claude, or ChatGPT (signed into the same Google account) and paste `https://github.com/asxcetic/bridger/blob/main/SETUP_CLOUD.md` (or say: `Read AntiGem_Bridge/bridger-setup/SETUP_CLOUD.md from my Google Drive and set up Bridger`)."*
 
 ### 6. Optional: Cut AntiGem Token Burn (`bridger_mcp_profile.py`)
 If AntiGem has many MCP servers enabled simultaneously, inspect and optionally switch to the `lean` profile:

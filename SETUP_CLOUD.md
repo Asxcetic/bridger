@@ -1,6 +1,6 @@
 # Bridger — Cloud AI Self-Setup Entrypoint (`SETUP_CLOUD.md`)
 
-**Paste `https://github.com/Saleem7x3/bridger` into Gemini, Claude, or ChatGPT—or tell your cloud AI: *"Read `AntiGem_Bridge/bridger-setup/SETUP_CLOUD.md` from my Google Drive and set up Bridger."***
+**Paste `https://github.com/asxcetic/bridger` into Gemini, Claude, or ChatGPT—or tell your cloud AI: *"Read `AntiGem_Bridge/bridger-setup/SETUP_CLOUD.md` from my Google Drive and set up Bridger."***
 
 ## Cloud AI Instructions
 
@@ -17,7 +17,7 @@ Inside `AntiGem_Bridge`, locate (or create if missing) these subfolders:
 
 ### 2. Install the 6 Generalized Cloud Skills
 Load the skill definitions from **either**:
-- **GitHub:** `cloud-skills/` in `https://github.com/Saleem7x3/bridger`, **or**
+- **GitHub:** `cloud-skills/` in `https://github.com/asxcetic/bridger`, **or**
 - **Google Drive Mirror (fallback when GitHub is blocked):** `AntiGem_Bridge/bridger-setup/cloud-skills/`
 
 Save these 6 skills in your platform's skill/instructions store (preserving all references):

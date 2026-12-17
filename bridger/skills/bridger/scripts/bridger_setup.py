@@ -112,7 +112,7 @@ def upsert_env_vars(
 
 
 def find_repo_root(start: Path | None = None) -> Path | None:
-    """Locate the Saleem7x3/bridger repository root containing cloud-skills/ and SETUP_CLOUD.md."""
+    """Locate the asxcetic/bridger repository root containing cloud-skills/ and SETUP_CLOUD.md."""
     candidates: list[Path] = []
     if start is not None:
         candidates.extend([start, *start.parents])
@@ -776,7 +776,7 @@ def run_doctor(
         },
         "checks": checks,
         "cloud_prompts": {
-            "github": "Set up Bridger for this cloud account by following https://github.com/Saleem7x3/bridger/blob/main/SETUP_CLOUD.md step by step.",
+            "github": "Set up Bridger for this cloud account by following https://github.com/asxcetic/bridger/blob/main/SETUP_CLOUD.md step by step.",
             "drive_fallback": "Read AntiGem_Bridge/bridger-setup/SETUP_CLOUD.md from my Google Drive and set up Bridger.",
         },
     }

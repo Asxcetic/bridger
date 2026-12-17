@@ -43,10 +43,10 @@ You don't need to memorize commands or edit config files by hand. Just paste two
 Open **AntiGem** (or **Claude Code, Codex, OpenCode, or Antigravity**), start a new chat, and paste this:
 
 > ```text
-> Set up Bridger on this device by following https://github.com/Saleem7x3/bridger/blob/main/SETUP_LOCAL.md step by step. Ask me which default CLI and reply mode I want, handle all setup automatically, and pause only when you need my Google sign-in or approval.
+> Set up Bridger on this device by following https://github.com/asxcetic/bridger/blob/main/SETUP_LOCAL.md step by step. Ask me which default CLI and reply mode I want, handle all setup automatically, and pause only when you need my Google sign-in or approval.
 > ```
 
-*(Using AntiGem's plugin menu instead? Go to **Settings → Custom AntiGem Plugins → Repositories**, add `Saleem7x3/bridger`, tap **Install**, then open a chat with `/plu:bridger:bridger` and ask it to set Bridger up for you.)*
+*(Using AntiGem's plugin menu instead? Go to **Settings → Custom AntiGem Plugins → Repositories**, add `asxcetic/bridger`, tap **Install**, then open a chat with `/plu:bridger:bridger` and ask it to set Bridger up for you.)*
 
 **What you'll be asked to tap during Step 1:**
 1. **Pick your preferences:** Choose your default local CLI (Antigravity, Claude Code, Codex, or OpenCode) and your reply mode (**Email** with `EMAIL_FORMAT=minimal` is recommended for instant 1-line wake-ups; choose **Drive-only** if you want to skip Gmail setup).
@@ -62,7 +62,7 @@ Open **AntiGem** (or **Claude Code, Codex, OpenCode, or Antigravity**), start a 
 Now open **Gemini, Claude, or ChatGPT** (signed into the **same Google account** with Google Drive connected) and paste this:
 
 > ```text
-> Set up Bridger for this cloud account by following https://github.com/Saleem7x3/bridger/blob/main/SETUP_CLOUD.md step by step.
+> Set up Bridger for this cloud account by following https://github.com/asxcetic/bridger/blob/main/SETUP_CLOUD.md step by step.
 > ```
 
 **If your cloud chatbot says it can't open GitHub links**, paste this instead (Step 1 automatically mirrored the setup files into your Drive!):
@@ -102,4 +102,4 @@ Once the test succeeds, you can talk to your cloud chatbot normally—for exampl
 ## Keeping Bridger Updated
 
 - **In AntiGem:** Open **Settings → Custom AntiGem Plugins** and tap **Update** on **Bridger** (your settings and `.env` stay intact).
-- **In your cloud chatbot:** Tell it *"Check `Saleem7x3/bridger` and update my Bridger skills to the latest version."*
+- **In your cloud chatbot:** Tell it *"Check `asxcetic/bridger` and update my Bridger skills to the latest version."*
