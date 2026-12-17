@@ -32,10 +32,12 @@ AUTOSTART_LOG="$LOCAL_DIR/autostart.log"
 
 VERBOSE=0
 FORCE_RESTART=0
+ON_APP_OPEN=0
 for _arg in "$@"; do
   case "$_arg" in
     --verbose|-v) VERBOSE=1 ;;
     --restart|-r) FORCE_RESTART=1 ;;
+    --on-app-open) ON_APP_OPEN=1 ;;
   esac
 done
 
@@ -88,6 +90,30 @@ AUTOSTART="$(_read_env_var BRIDGER_AUTOSTART 1)"
 if [[ "$AUTOSTART" == "0" || "${AUTOSTART,,}" == "false" || "${AUTOSTART,,}" == "off" ]]; then
   _log "Disabled via BRIDGER_AUTOSTART=$AUTOSTART"
   exit 0
+fi
+
+if [[ "$ON_APP_OPEN" -eq 1 ]]; then
+  AUTO_RESTART_OPEN="$(_read_env_var BRIDGER_AUTO_RESTART_ON_OPEN 1)"
+  if [[ "$AUTO_RESTART_OPEN" == "0" || "${AUTO_RESTART_OPEN,,}" == "false" || "${AUTO_RESTART_OPEN,,}" == "off" ]]; then
+    _log "App-open auto-restart disabled via BRIDGER_AUTO_RESTART_ON_OPEN=$AUTO_RESTART_OPEN"
+    exit 0
+  fi
+  COOLDOWN_SECS="$(_read_env_var BRIDGER_OPEN_RESTART_COOLDOWN 10)"
+  STAMP_FILE="$LOCAL_DIR/.last_open_restart"
+  NOW_EPOCH="$(date +%s 2>/dev/null || echo 0)"
+  if [[ -f "$STAMP_FILE" ]]; then
+    LAST_EPOCH="$(cat "$STAMP_FILE" 2>/dev/null || echo 0)"
+    if [[ "$NOW_EPOCH" =~ ^[0-9]+$ && "$LAST_EPOCH" =~ ^[0-9]+$ && "$COOLDOWN_SECS" =~ ^[0-9]+$ ]]; then
+      if (( NOW_EPOCH - LAST_EPOCH < COOLDOWN_SECS )); then
+        _log "App-open restart skipped (cooldown ${COOLDOWN_SECS}s)"
+        exit 0
+      fi
+    fi
+  fi
+  printf '%s
+' "$NOW_EPOCH" > "$STAMP_FILE" 2>/dev/null || true
+  FORCE_RESTART=1
+  _log "AntiGem opened/reopened -> triggering Bridger auto-restart"
 fi
 
 WATCHER="$LOCAL_DIR/antigem_watcher.sh"

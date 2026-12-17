@@ -1900,6 +1900,8 @@ class BridgerBackend:
             updates["EMAIL_FORMAT"] = email_format
         if "alert_on_error" in payload:
             updates["ALERT_ON_ERROR"] = "1" if bool(payload["alert_on_error"]) else "0"
+        if "auto_restart_on_open" in payload:
+            updates["BRIDGER_AUTO_RESTART_ON_OPEN"] = "1" if bool(payload["auto_restart_on_open"]) else "0"
         if not updates:
             return 400, {"ok": False, "error": "No valid configuration fields provided."}
 
@@ -1957,7 +1959,11 @@ class BridgerBackend:
                 return code, {"ok": False, "error": send_res.get("error") or "Test email failed", **res}
         return (200 if res.get("ok") else 400), res
 
-    def install_autostart_hooks(self) -> tuple[int, dict]:
+    def install_autostart_hooks(self, payload: dict | None = None) -> tuple[int, dict]:
+        if isinstance(payload, dict) and "auto_restart_on_open" in payload and bridger_setup is not None:
+            env_path = self.bridge_dir / ".env"
+            val = "1" if bool(payload["auto_restart_on_open"]) else "0"
+            bridger_setup.upsert_env_vars(env_path, {"BRIDGER_AUTO_RESTART_ON_OPEN": val}, example_path=self.bridge_dir / ".env.example")
         installer = self.bridge_dir / "install_autostart.sh"
         if not installer.is_file():
             return 404, {"ok": False, "error": f"install_autostart.sh not found at {installer}"}
@@ -1965,6 +1971,17 @@ class BridgerBackend:
         env = os.environ.copy()
         env["LOCAL_BRIDGE_DIR"] = str(self.bridge_dir)
         proc = subprocess.run([str(installer), "--install"], capture_output=True, text=True, env=env, timeout=20)
+        out = "\n".join(x.strip() for x in (proc.stdout, proc.stderr) if x.strip())
+        return (200 if proc.returncode == 0 else 500), {"ok": proc.returncode == 0, "detail": out}
+
+    def restart_bridger_services(self) -> tuple[int, dict]:
+        autostart = self.bridge_dir / "bridger_autostart.sh"
+        if not autostart.is_file():
+            return 404, {"ok": False, "error": f"bridger_autostart.sh not found at {autostart}"}
+        os.chmod(autostart, 0o755)
+        env = os.environ.copy()
+        env["LOCAL_BRIDGE_DIR"] = str(self.bridge_dir)
+        proc = subprocess.run([str(autostart), "--restart", "--verbose"], capture_output=True, text=True, env=env, timeout=20)
         out = "\n".join(x.strip() for x in (proc.stdout, proc.stderr) if x.strip())
         return (200 if proc.returncode == 0 else 500), {"ok": proc.returncode == 0, "detail": out}
 
@@ -2249,7 +2266,14 @@ SETUP_WIZARD_HTML = """<!doctype html>
 
     <div class="card">
       <h2>4. Autostart &amp; Cloud AI Setup Prompt</h2>
-      <button type="button" id="autostart-btn" class="btn">Install / Repair Autostart &amp; Watcher</button>
+      <label class="row" style="gap:8px;margin:4px 0 10px;color:var(--text);">
+        <input id="auto-restart-open" type="checkbox" checked style="width:auto;" />
+        <span>Auto-restart Bridger when AntiGem opens or reopens</span>
+      </label>
+      <div class="row" style="gap:8px;flex-wrap:wrap;">
+        <button type="button" id="autostart-btn" class="btn">Install / Repair Autostart &amp; Watcher</button>
+        <button type="button" id="restart-bridger-btn" class="btn">Restart Bridger Now</button>
+      </div>
       <div id="autostart-msg" class="status"></div>
       <label for="cloud-prompt">Paste this into Gemini, Claude, or ChatGPT (same Google account)</label>
       <textarea id="cloud-prompt" readonly></textarea>
@@ -2271,6 +2295,7 @@ SETUP_WIZARD_HTML = """<!doctype html>
     const gmailPass = document.getElementById("gmail-pass");
     const gmailSendTest = document.getElementById("gmail-send-test");
     const gmailMsg = document.getElementById("gmail-msg");
+    const autoRestartOpen = document.getElementById("auto-restart-open");
     const autostartMsg = document.getElementById("autostart-msg");
     const cloudPromptEl = document.getElementById("cloud-prompt");
     const copyMsg = document.getElementById("copy-msg");
@@ -2296,6 +2321,7 @@ SETUP_WIZARD_HTML = """<!doctype html>
         if (cfg.reply_mode) replySel.value = cfg.reply_mode;
         if (cfg.email_format) fmtSel.value = cfg.email_format;
         if (cfg.gmail_address && !gmailAddr.value) gmailAddr.value = cfg.gmail_address;
+        if (typeof cfg.auto_restart_on_open === "boolean") autoRestartOpen.checked = cfg.auto_restart_on_open;
         if (data.cloud_prompts) cloudPromptEl.value = data.cloud_prompts.github;
 
         checksEl.innerHTML = (data.checks || []).map(c => `
@@ -2442,6 +2468,45 @@ SETUP_WIZARD_HTML = """<!doctype html>
       }
     });
 
+    autoRestartOpen.addEventListener("change", async () => {
+      autostartMsg.className = "status";
+      autostartMsg.textContent = "Saving auto-restart preference...";
+      try {
+        const res = await fetch("/api/setup/config", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ auto_restart_on_open: autoRestartOpen.checked }),
+        });
+        const data = await res.json();
+        autostartMsg.className = data.ok ? "status ok" : "status err";
+        autostartMsg.textContent = data.ok
+          ? (autoRestartOpen.checked ? "Auto-restart on AntiGem open enabled." : "Auto-restart on AntiGem open disabled.")
+          : (data.error || "Failed to save.");
+      } catch (err) {
+        autostartMsg.className = "status err";
+        autostartMsg.textContent = "Request failed: " + err;
+      }
+    });
+
+    document.getElementById("restart-bridger-btn").addEventListener("click", async () => {
+      autostartMsg.className = "status";
+      autostartMsg.textContent = "Restarting Bridger watcher...";
+      try {
+        const res = await fetch("/api/setup/restart", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{}",
+        });
+        const data = await res.json();
+        autostartMsg.className = data.ok ? "status ok" : "status err";
+        autostartMsg.textContent = data.ok ? "Bridger watcher restarted!" : (data.error || "Restart failed.");
+        loadStatus(false);
+      } catch (err) {
+        autostartMsg.className = "status err";
+        autostartMsg.textContent = "Request failed: " + err;
+      }
+    });
+
     document.getElementById("autostart-btn").addEventListener("click", async () => {
       autostartMsg.className = "status";
       autostartMsg.textContent = "Installing autostart hooks...";
@@ -2449,7 +2514,7 @@ SETUP_WIZARD_HTML = """<!doctype html>
         const res = await fetch("/api/setup/autostart", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: "{}",
+          body: JSON.stringify({ auto_restart_on_open: autoRestartOpen.checked }),
         });
         const data = await res.json();
         autostartMsg.className = data.ok ? "status ok" : "status err";
@@ -2706,7 +2771,12 @@ def make_handler(backend: BridgerBackend) -> type[BaseHTTPRequestHandler]:
                     return
 
                 if path == "/api/setup/autostart":
-                    code, data = backend.install_autostart_hooks()
+                    code, data = backend.install_autostart_hooks(payload)
+                    self._send_json(code, data)
+                    return
+
+                if path == "/api/setup/restart":
+                    code, data = backend.restart_bridger_services()
                     self._send_json(code, data)
                     return
 

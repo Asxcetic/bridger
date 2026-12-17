@@ -768,6 +768,7 @@ def run_doctor(
             "reply_mode": reply_mode,
             "email_format": email_format,
             "alert_on_error": alert_on_error,
+            "auto_restart_on_open": (env.get("BRIDGER_AUTO_RESTART_ON_OPEN") or "1").strip().lower() not in ("0", "false", "no", "off"),
             "gmail_configured": gmail_configured,
             "gmail_address": gmail_addr,
             "has_custom_drive_client": rclone_info.get("has_custom_client", False),

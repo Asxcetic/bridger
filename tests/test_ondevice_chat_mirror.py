@@ -125,5 +125,20 @@ class TestOnDeviceChatMirror(unittest.TestCase):
         self.assertEqual(len(list(self.local_chats.glob("*.json"))), 1)
 
 
+
+    def test_autostart_on_app_open_toggle(self):
+        import subprocess
+        autostart = REPO_ROOT / "bridger" / "skills" / "bridger" / "scripts" / "bridger_autostart.sh"
+        bridge_dir = Path(self.tmp.name) / "bridge_test"
+        bridge_dir.mkdir(parents=True, exist_ok=True)
+        (bridge_dir / ".env").write_text("BRIDGER_AUTOSTART=1\nBRIDGER_AUTO_RESTART_ON_OPEN=0\n", encoding="utf-8")
+        env = os.environ.copy()
+        env["LOCAL_BRIDGE_DIR"] = str(bridge_dir)
+        env["BRIDGE_ENV_FILE"] = str(bridge_dir / ".env")
+        proc = subprocess.run(["bash", str(autostart), "--on-app-open", "--verbose"], capture_output=True, text=True, env=env, timeout=10)
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("App-open auto-restart disabled", proc.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
