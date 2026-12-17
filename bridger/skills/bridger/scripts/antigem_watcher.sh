@@ -931,7 +931,7 @@ process_task() {
         output="$(_ensure_nonzero_output "$exit_code" "$output" "$base_name" "bash" "$task_workdir")"
         ui_out_tmp="$(mktemp)"
         printf "%s" "$output" > "$ui_out_tmp"
-        python3 "$HOME/.antigem_bridge/ui_activity_logger.py" finish --task "$base_name" --mode "bash" --exit-code "$exit_code" --input-file "$prompt_tmp" --output-file "$ui_out_tmp" --project "$task_project" --workdir "$task_workdir" >/dev/null 2>&1 || true
+        python3 "$HOME/.antigem_bridge/ui_activity_logger.py" finish --task "$base_name" --mode "bash" --exit-code "$exit_code" --input-file "$prompt_tmp" --output-file "$ui_out_tmp" --project "$task_project" --workdir "$task_workdir" --chat "$task_chat" >/dev/null 2>&1 || true
         rm -f "$ui_out_tmp"
       fi
       ;;
@@ -951,7 +951,7 @@ process_task() {
       exit_code=$?
       ui_out_tmp="$(mktemp)"
       printf "%s" "$output" > "$ui_out_tmp"
-      python3 "$HOME/.antigem_bridge/ui_activity_logger.py" finish --task "$base_name" --mode "mcp" --exit-code "$exit_code" --input-file "$prompt_tmp" --output-file "$ui_out_tmp" --project "$task_project" --workdir "$task_workdir" >/dev/null 2>&1 || true
+      python3 "$HOME/.antigem_bridge/ui_activity_logger.py" finish --task "$base_name" --mode "mcp" --exit-code "$exit_code" --input-file "$prompt_tmp" --output-file "$ui_out_tmp" --project "$task_project" --workdir "$task_workdir" --chat "$task_chat" >/dev/null 2>&1 || true
       rm -f "$ui_out_tmp"
       ;;
     harness)
@@ -998,7 +998,7 @@ process_task() {
         fi
         ui_out_tmp="$(mktemp)"
         printf "%s" "$output" > "$ui_out_tmp"
-        python3 "$HOME/.antigem_bridge/ui_activity_logger.py" finish --task "$base_name" --mode "harness" --exit-code "$exit_code" --input-file "$prompt_tmp" --output-file "$ui_out_tmp" --project "$task_project" --workdir "$task_workdir" >/dev/null 2>&1 || true
+        python3 "$HOME/.antigem_bridge/ui_activity_logger.py" finish --task "$base_name" --mode "harness" --agent "$task_agent" --exit-code "$exit_code" --input-file "$prompt_tmp" --output-file "$ui_out_tmp" --project "$task_project" --workdir "$task_workdir" --chat "$task_chat" >/dev/null 2>&1 || true
         rm -f "$ui_out_tmp"
       fi
       ;;
@@ -1053,6 +1053,10 @@ process_task() {
         fi
         rm -f "$ledger_in_tmp"
       fi
+      ui_out_tmp="$(mktemp)"
+      printf "%s" "$output" > "$ui_out_tmp"
+      python3 "$HOME/.antigem_bridge/ui_activity_logger.py" finish --task "$base_name" --mode "$agent_run_mode" --agent "$task_agent" --exit-code "$exit_code" --input-file "$prompt_tmp" --output-file "$ui_out_tmp" --project "$task_project" --workdir "$task_workdir" --chat "$task_chat" >/dev/null 2>&1 || true
+      rm -f "$ui_out_tmp"
       ;;
   esac
   set -e

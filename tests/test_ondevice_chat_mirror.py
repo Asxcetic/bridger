@@ -1,0 +1,129 @@
+"""Unit tests for On-device (AgentKind.LOCAL) Bridger chat mirroring & subagent nesting."""
+import importlib.util
+import json
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+LOGGER_PATH = REPO_ROOT / "bridger" / "skills" / "bridger" / "scripts" / "ui_activity_logger.py"
+
+
+def _load_logger():
+    spec = importlib.util.spec_from_file_location("ui_activity_logger", LOGGER_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec and spec.loader
+    spec.loader.exec_module(mod)
+    return mod
+
+
+class TestOnDeviceChatMirror(unittest.TestCase):
+    def setUp(self):
+        self.mod = _load_logger()
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.local_chats = Path(self.tmp.name) / "local_chats"
+        self.chats_dir = Path(self.tmp.name) / "chats"
+        self.chats_dir.mkdir(parents=True, exist_ok=True)
+        self.env_patch = mock.patch.dict(
+            os.environ,
+            {
+                "BRIDGER_LOCAL_CHATS_DIR": str(self.local_chats),
+                "BRIDGER_CHATS_DIR": str(self.chats_dir),
+                "BRIDGER_CHAT_STORE": "local",
+                "BRIDGER_LOCAL_SUBAGENT_CHATS": "1",
+                "BRIDGER_MIRROR_ZERO_TOKEN_CHATS": "1",
+            },
+            clear=False,
+        )
+        self.env_patch.start()
+        self.addCleanup(self.env_patch.stop)
+
+    def test_parent_uses_gemini_chat_title_from_registry_and_spawns_nested_child(self):
+        (self.chats_dir / "bridger-chat-visibility.json").write_text(
+            json.dumps({"slug": "bridger-chat-visibility", "title": "Bridger Chat Visibility"}),
+            encoding="utf-8",
+        )
+
+        parent_p, child_p = self.mod.mirror_to_local_chat(
+            task="task_probe_ondevice.md",
+            mode="bash",
+            exit_code="0",
+            inp="ls -la /data/user/0/ai.antigem/files/local_chats",
+            out="total 11\ndrwx------ media",
+            project="bridger",
+            workdir="/tmp/bridger",
+            chat_slug="bridger-chat-visibility",
+        )
+        self.assertIsNotNone(parent_p)
+        self.assertIsNotNone(child_p)
+
+        parent = json.loads(Path(parent_p).read_text(encoding="utf-8"))
+        child = json.loads(Path(child_p).read_text(encoding="utf-8"))
+
+        self.assertEqual(parent["id"], "bridger_chat_bridger-chat-visibility")
+        self.assertEqual(parent["title"], "Bridger Chat Visibility")
+        self.assertEqual(len(parent["messages"]), 2)
+        self.assertFalse(parent["messages"][1]["error"])
+
+        self.assertEqual(child["parentConversationId"], parent["id"])
+        self.assertEqual(child["subagentRole"], "Bash: probe_ondevice")
+        self.assertEqual(child["subagentTypeName"], "bash")
+        self.assertTrue(child["readOnly"])
+        self.assertEqual(len(child["messages"]), 2)
+
+    def test_second_run_appends_to_parent_and_creates_second_subagent_child(self):
+        parent1, child1 = self.mod.mirror_to_local_chat(
+            task="task_first_check.md",
+            mode="harness",
+            exit_code="0",
+            inp="apply bundle",
+            out="ok",
+            project="bridger",
+            workdir="/tmp/bridger",
+            chat_slug="my-feature-chat",
+        )
+        parent2, child2 = self.mod.mirror_to_local_chat(
+            task="task_fix_ui.md",
+            mode="agent",
+            agent="agy",
+            exit_code="1",
+            inp="fix drawer",
+            out="compile error",
+            project="bridger",
+            workdir="/tmp/bridger",
+            chat_slug="my-feature-chat",
+        )
+        self.assertEqual(parent1, parent2)
+        self.assertNotEqual(child1, child2)
+
+        parent = json.loads(Path(parent2).read_text(encoding="utf-8"))
+        child = json.loads(Path(child2).read_text(encoding="utf-8"))
+        self.assertEqual(parent["title"], "My Feature Chat")
+        self.assertEqual(len(parent["messages"]), 4)
+        self.assertTrue(parent["messages"][3]["error"])
+        self.assertEqual(child["subagentRole"], "Agent (agy): fix_ui")
+        self.assertEqual(child["subagentTypeName"], "agent:agy")
+        self.assertTrue(child["messages"][1]["error"])
+
+    def test_subagent_toggle_off_writes_only_parent(self):
+        with mock.patch.dict(os.environ, {"BRIDGER_LOCAL_SUBAGENT_CHATS": "0"}):
+            parent_p, child_p = self.mod.mirror_to_local_chat(
+                task="task_quick.md",
+                mode="mcp",
+                exit_code="0",
+                inp="notes_list",
+                out="[]",
+                project="bridger",
+                workdir="/tmp/bridger",
+                chat_slug="flat-chat",
+            )
+        self.assertIsNotNone(parent_p)
+        self.assertIsNone(child_p)
+        self.assertEqual(len(list(self.local_chats.glob("*.json"))), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()

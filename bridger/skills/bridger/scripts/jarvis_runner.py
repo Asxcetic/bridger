@@ -812,7 +812,29 @@ def run_via_jarvis(args: argparse.Namespace, prompt_text: str) -> int:
         headless_guard=not getattr(args, "no_headless_guard", False),
     )
     task_mode = getattr(args, "mode", "agent") or "agent"
-    chat_title = f"[Bridge] {project}" if reuse_project_chat else derive_title(args.title, mode=task_mode)
+    chat_slug = (getattr(args, "chat", "") or "").strip()
+    gemini_chat_title = ""
+    if chat_slug:
+        chats_dir = Path(os.environ.get("BRIDGER_CHATS_DIR") or (Path.home() / ".antigem_bridge" / "chats"))
+        meta_path = chats_dir / f"{chat_slug}.json"
+        if meta_path.is_file():
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(meta, dict):
+                    for k in ("title", "chat_title", "name"):
+                        v = str(meta.get(k) or "").strip()
+                        if v:
+                            gemini_chat_title = v
+                            break
+            except Exception:
+                pass
+        if not gemini_chat_title:
+            words = [w for w in re.split(r"[-_\s]+", chat_slug) if w]
+            gemini_chat_title = " ".join(w.capitalize() if w.islower() else w for w in words)
+    if gemini_chat_title:
+        chat_title = gemini_chat_title
+    else:
+        chat_title = f"[Bridge] {project}" if reuse_project_chat else derive_title(args.title, mode=task_mode)
     task_id = None
 
     if reuse_project_chat:
