@@ -198,8 +198,25 @@ class TestJarvisRunnerSingleChatReuse(unittest.TestCase):
         )
         self.assertEqual(
             jr._chat_registry_key("agy", "projA", ""),
-            "agy:proja",
+            "",
         )
+
+    def test_empty_chat_slug_never_hijacks_existing_chat(self):
+        jr = self._load_jarvis_runner()
+
+        class ExplodingClient:
+            def call_tool(self, name, args):
+                raise AssertionError(f"Should not query Jarvis when chat_slug is empty: {name}")
+
+        cid, busy = jr._find_reusable_project_chat(
+            ExplodingClient(),
+            "agy",
+            "sss-revival-hunter-ch163",
+            "[Bridge] sss-revival-hunter-ch163",
+            chat_slug="",
+        )
+        self.assertIsNone(cid)
+        self.assertFalse(busy)
 
     def test_find_reusable_chat_matches_across_projects_by_chat_slug(self):
         jr = self._load_jarvis_runner()

@@ -728,11 +728,11 @@ def _save_project_chats_registry(data: dict, path: str = PROJECT_CHATS_REGISTRY)
 
 
 def _chat_registry_key(agent: str, project: str, chat_slug: str = "") -> str:
-    """Build stable reuse key: 1 chat per (agent, chat_slug) when --chat is provided."""
+    """Build strict reuse key: ONLY reuse when --chat <chat_slug> is explicitly provided."""
     slug = (chat_slug or "").strip().casefold()
     if slug:
         return f"{agent.lower()}:chat:{slug}"
-    return f"{agent.lower()}:{project.strip().casefold()}"
+    return ""
 
 
 def _find_reusable_project_chat(
@@ -742,8 +742,16 @@ def _find_reusable_project_chat(
     title: str,
     chat_slug: str = "",
 ) -> tuple[str | None, bool]:
-    """Return (idle_chat_id, primary_exists_but_busy) for (agent, chat_slug|project)."""
+    """Return (idle_chat_id, primary_exists_but_busy) strictly for (agent, chat_slug).
+
+    Never reuses chats by project alone (when chat_slug is empty), because unrelated
+    cloud chats that omit # CHAT: or fall back to the active IDE project would
+    otherwise hijack each other's conversations.
+    """
     slug = (chat_slug or "").strip()
+    if not slug:
+        return None, False
+
     key = _chat_registry_key(agent, project, slug)
     reg = _load_project_chats_registry()
     candidates: list[str] = []
@@ -751,24 +759,15 @@ def _find_reusable_project_chat(
     if isinstance(entry, dict) and entry.get("chat_id"):
         candidates.append(str(entry["chat_id"]))
 
-    # Also check legacy agent:project key only when its saved title matches
-    if slug:
-        legacy = reg.get(f"{agent.lower()}:{project.strip().casefold()}")
-        if (
-            isinstance(legacy, dict)
-            and legacy.get("chat_id")
-            and str(legacy.get("title") or "").strip().casefold() == title.strip().casefold()
-            and str(legacy["chat_id"]) not in candidates
-        ):
-            candidates.append(str(legacy["chat_id"]))
-
+    # Secondary lookup: exact Gemini chat title match for this agent (only if not
+    # already owned by a different chat_slug in project_chats.json).
+    owned_by_other = {
+        str(v.get("chat_id"))
+        for k, v in reg.items()
+        if k != key and isinstance(v, dict) and v.get("chat_id")
+    }
     try:
-        # When chat_slug is set, search across all projects for this agent so project
-        # drift between tasks from the same Gemini chat never spawns duplicate chats.
-        list_args: dict = {"agent": agent, "limit": 50}
-        if not slug:
-            list_args["project"] = project
-        listed_raw = client.call_tool("jarvis_list_chats", list_args)
+        listed_raw = client.call_tool("jarvis_list_chats", {"agent": agent, "limit": 50})
         listed_obj = try_json(listed_raw) or {}
         chats = listed_obj.get("chats") if isinstance(listed_obj, dict) else []
         if isinstance(chats, list):
@@ -778,8 +777,7 @@ def _find_reusable_project_chat(
                     continue
                 cid = str(c.get("id") or "").strip()
                 ctitle = str(c.get("title") or "").strip().casefold()
-                matched = (ctitle == target_title) if slug else ctitle.startswith(target_title)
-                if cid and matched and cid not in candidates:
+                if cid and target_title and ctitle == target_title and cid not in candidates and cid not in owned_by_other:
                     candidates.append(cid)
     except Exception:
         pass
@@ -927,9 +925,10 @@ def run_via_jarvis(args: argparse.Namespace, prompt_text: str) -> int:
         if not task_id:
             raise McpUnavailableError(f"No task_id in jarvis_task_start response: {start_raw[:300]}")
 
-        if reuse_project_chat and not is_ephemeral_overflow:
+        reg_key = _chat_registry_key(args.agent, project, chat_slug)
+        if reuse_project_chat and reg_key and not is_ephemeral_overflow:
             reg = _load_project_chats_registry()
-            reg[_chat_registry_key(args.agent, project, chat_slug)] = {
+            reg[reg_key] = {
                 "chat_id": task_id,
                 "title": chat_title,
                 "project": project,
