@@ -175,3 +175,116 @@ class TestOnDeviceChatMirror(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestJarvisRunnerSingleChatReuse(unittest.TestCase):
+    def _load_jarvis_runner(self):
+        import importlib.util
+        script = Path(__file__).resolve().parent.parent / "bridger" / "skills" / "bridger" / "scripts" / "jarvis_runner.py"
+        spec = importlib.util.spec_from_file_location("jarvis_runner", str(script))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_chat_registry_key_prefers_chat_slug_over_project(self):
+        jr = self._load_jarvis_runner()
+        self.assertEqual(
+            jr._chat_registry_key("agy", "projA", "bridger-chat-visibility"),
+            "agy:chat:bridger-chat-visibility",
+        )
+        self.assertEqual(
+            jr._chat_registry_key("agy", "projB", "bridger-chat-visibility"),
+            "agy:chat:bridger-chat-visibility",
+        )
+        self.assertEqual(
+            jr._chat_registry_key("agy", "projA", ""),
+            "agy:proja",
+        )
+
+    def test_find_reusable_chat_matches_across_projects_by_chat_slug(self):
+        jr = self._load_jarvis_runner()
+        calls = []
+
+        class FakeClient:
+            def call_tool(self, name, args):
+                calls.append((name, args))
+                if name == "jarvis_list_chats":
+                    return json.dumps({
+                        "chats": [
+                            {"id": "c-other", "title": "Other Chat", "project": "General"},
+                            {"id": "c-target", "title": "Bridger Chat Visibility in AntiGem", "project": "bridger"},
+                        ]
+                    })
+                if name == "jarvis_get_chat":
+                    return json.dumps({"id": args["id"], "running": False})
+                return "{}"
+
+        with tempfile.TemporaryDirectory() as td:
+            reg_path = Path(td) / "project_chats.json"
+            old_reg = jr.PROJECT_CHATS_REGISTRY
+            jr.PROJECT_CHATS_REGISTRY = str(reg_path)
+            try:
+                cid, busy = jr._find_reusable_project_chat(
+                    FakeClient(),
+                    "agy",
+                    "different_project",
+                    "Bridger Chat Visibility in AntiGem",
+                    chat_slug="bridger-chat-visibility",
+                )
+            finally:
+                jr.PROJECT_CHATS_REGISTRY = old_reg
+
+        self.assertEqual(cid, "c-target")
+        self.assertFalse(busy)
+        list_calls = [a for n, a in calls if n == "jarvis_list_chats"]
+        self.assertEqual(len(list_calls), 1)
+        self.assertNotIn("project", list_calls[0])
+
+    def test_find_reusable_chat_flags_busy_primary_for_ephemeral_overflow(self):
+        jr = self._load_jarvis_runner()
+        deleted = []
+
+        class FakeClient:
+            def call_tool(self, name, args):
+                if name == "jarvis_list_chats":
+                    return json.dumps({
+                        "chats": [
+                            {"id": "c-primary", "title": "Bridger Chat Visibility in AntiGem"},
+                        ]
+                    })
+                if name == "jarvis_get_chat":
+                    return json.dumps({"id": args["id"], "running": True})
+                if name == "jarvis_delete_chat":
+                    deleted.append(args["id"])
+                    return "{}"
+                return "{}"
+
+        client = FakeClient()
+        with tempfile.TemporaryDirectory() as td:
+            reg_path = Path(td) / "project_chats.json"
+            old_reg = jr.PROJECT_CHATS_REGISTRY
+            jr.PROJECT_CHATS_REGISTRY = str(reg_path)
+            try:
+                cid, busy = jr._find_reusable_project_chat(
+                    client,
+                    "agy",
+                    "bridger",
+                    "Bridger Chat Visibility in AntiGem",
+                    chat_slug="bridger-chat-visibility",
+                )
+            finally:
+                jr.PROJECT_CHATS_REGISTRY = old_reg
+
+        self.assertIsNone(cid)
+        self.assertTrue(busy)
+
+        old_keep = os.environ.get("KEEP_JARVIS_UI_CHAT")
+        os.environ["KEEP_JARVIS_UI_CHAT"] = "1"
+        try:
+            jr._maybe_delete_ui_chat(client, "c-overflow", keep_ui_chat=True, force_delete=True)
+        finally:
+            if old_keep is None:
+                os.environ.pop("KEEP_JARVIS_UI_CHAT", None)
+            else:
+                os.environ["KEEP_JARVIS_UI_CHAT"] = old_keep
+        self.assertEqual(deleted, ["c-overflow"])

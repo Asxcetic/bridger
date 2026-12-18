@@ -12,3 +12,4 @@ Use this skill to offload multi-step work from the main session into **2–4 par
 2. **Reserve `# MODE: harness` (no agent) / `# MODE: bash` for 1-Shot Atomic Ops:** Only use shell-only modes for single deterministic commands (e.g., applying `# BUNDLE:`, status check, single verify).
 3. **Worktree Isolation:** Always assign a distinct `# WORKTREE: <branch>` whenever 2+ parallel workers modify the same Git repository.
 4. **Zero Main-Context Polling:** Do not poll in the main session; let `invoke_subagent` wake the coordinator asynchronously. Inspect only the `<thinking>`-stripped Execution Ledger (`outbox/`) and `runs/<task>.json` receipt.
+5. **Inherit Parent `# CHAT: <chat_slug>`:** Pass the parent Gemini conversation's exact `# CHAT: <chat_slug>` into every subagent prompt and every queued Bridger task header so all parallel agent/harness runs group into the same single AntiGem chat (never omit `# CHAT:` or invent a per-subagent slug).

@@ -727,39 +727,77 @@ def _save_project_chats_registry(data: dict, path: str = PROJECT_CHATS_REGISTRY)
         pass
 
 
-def _find_reusable_project_chat(client: JarvisMcpClient, agent: str, project: str, title: str) -> str | None:
-    """Return an idle existing [Bridge] <project> chat_id for (agent, project), if available."""
-    key = f"{agent.lower()}:{project.strip().casefold()}"
+def _chat_registry_key(agent: str, project: str, chat_slug: str = "") -> str:
+    """Build stable reuse key: 1 chat per (agent, chat_slug) when --chat is provided."""
+    slug = (chat_slug or "").strip().casefold()
+    if slug:
+        return f"{agent.lower()}:chat:{slug}"
+    return f"{agent.lower()}:{project.strip().casefold()}"
+
+
+def _find_reusable_project_chat(
+    client: JarvisMcpClient,
+    agent: str,
+    project: str,
+    title: str,
+    chat_slug: str = "",
+) -> tuple[str | None, bool]:
+    """Return (idle_chat_id, primary_exists_but_busy) for (agent, chat_slug|project)."""
+    slug = (chat_slug or "").strip()
+    key = _chat_registry_key(agent, project, slug)
     reg = _load_project_chats_registry()
     candidates: list[str] = []
     entry = reg.get(key)
     if isinstance(entry, dict) and entry.get("chat_id"):
         candidates.append(str(entry["chat_id"]))
 
+    # Also check legacy agent:project key only when its saved title matches
+    if slug:
+        legacy = reg.get(f"{agent.lower()}:{project.strip().casefold()}")
+        if (
+            isinstance(legacy, dict)
+            and legacy.get("chat_id")
+            and str(legacy.get("title") or "").strip().casefold() == title.strip().casefold()
+            and str(legacy["chat_id"]) not in candidates
+        ):
+            candidates.append(str(legacy["chat_id"]))
+
     try:
-        listed_raw = client.call_tool("jarvis_list_chats", {"agent": agent, "project": project, "limit": 25})
+        # When chat_slug is set, search across all projects for this agent so project
+        # drift between tasks from the same Gemini chat never spawns duplicate chats.
+        list_args: dict = {"agent": agent, "limit": 50}
+        if not slug:
+            list_args["project"] = project
+        listed_raw = client.call_tool("jarvis_list_chats", list_args)
         listed_obj = try_json(listed_raw) or {}
         chats = listed_obj.get("chats") if isinstance(listed_obj, dict) else []
         if isinstance(chats, list):
+            target_title = title.strip().casefold()
             for c in chats:
                 if not isinstance(c, dict):
                     continue
                 cid = str(c.get("id") or "").strip()
-                ctitle = str(c.get("title") or "").strip()
-                if cid and ctitle.casefold().startswith(title.casefold()) and cid not in candidates:
+                ctitle = str(c.get("title") or "").strip().casefold()
+                matched = (ctitle == target_title) if slug else ctitle.startswith(target_title)
+                if cid and matched and cid not in candidates:
                     candidates.append(cid)
     except Exception:
         pass
 
+    primary_busy = False
     for cid in candidates:
         try:
             gc_raw = client.call_tool("jarvis_get_chat", {"id": cid})
             gc_obj = try_json(gc_raw)
-            if isinstance(gc_obj, dict) and gc_obj.get("id") and gc_obj.get("running") is not True:
-                return cid
+            if not (isinstance(gc_obj, dict) and gc_obj.get("id")):
+                continue
+            if gc_obj.get("running") is True:
+                primary_busy = True
+                continue
+            return cid, False
         except Exception:
             continue
-    return None
+    return None, primary_busy
 
 
 def run_via_jarvis(args: argparse.Namespace, prompt_text: str) -> int:
@@ -836,9 +874,14 @@ def run_via_jarvis(args: argparse.Namespace, prompt_text: str) -> int:
     else:
         chat_title = f"[Bridge] {project}" if reuse_project_chat else derive_title(args.title, mode=task_mode)
     task_id = None
+    is_ephemeral_overflow = False
 
     if reuse_project_chat:
-        existing_cid = _find_reusable_project_chat(client, args.agent, project, chat_title)
+        existing_cid, primary_busy = _find_reusable_project_chat(
+            client, args.agent, project, chat_title, chat_slug=chat_slug
+        )
+        if primary_busy and not existing_cid:
+            is_ephemeral_overflow = True
         if existing_cid:
             try:
                 client.call_tool(
@@ -884,13 +927,14 @@ def run_via_jarvis(args: argparse.Namespace, prompt_text: str) -> int:
         if not task_id:
             raise McpUnavailableError(f"No task_id in jarvis_task_start response: {start_raw[:300]}")
 
-        if reuse_project_chat:
+        if reuse_project_chat and not is_ephemeral_overflow:
             reg = _load_project_chats_registry()
-            reg[f"{args.agent.lower()}:{project.strip().casefold()}"] = {
+            reg[_chat_registry_key(args.agent, project, chat_slug)] = {
                 "chat_id": task_id,
                 "title": chat_title,
                 "project": project,
                 "agent": args.agent,
+                "chat_slug": chat_slug,
             }
             _save_project_chats_registry(reg)
 
@@ -1009,7 +1053,7 @@ def run_via_jarvis(args: argparse.Namespace, prompt_text: str) -> int:
                         )
                     print(f"[jarvis_runner] Chat {task_id} finished (via jarvis_get_chat)", file=sys.stderr)
                     print(final_text)
-                    _maybe_delete_ui_chat(client, task_id, getattr(args, "keep_ui_chat", False))
+                    _maybe_delete_ui_chat(client, task_id, getattr(args, "keep_ui_chat", False), force_delete=is_ephemeral_overflow)
                     return EXIT_OK
             continue
 
@@ -1052,7 +1096,7 @@ def run_via_jarvis(args: argparse.Namespace, prompt_text: str) -> int:
                     file=sys.stderr,
                 )
             print(final_text)
-            _maybe_delete_ui_chat(client, task_id, getattr(args, "keep_ui_chat", False))
+            _maybe_delete_ui_chat(client, task_id, getattr(args, "keep_ui_chat", False), force_delete=is_ephemeral_overflow)
             return EXIT_OK
 
         if state in ("failed", "stopped"):
@@ -1061,7 +1105,7 @@ def run_via_jarvis(args: argparse.Namespace, prompt_text: str) -> int:
             if final_text:
                 print(final_text)
             print(f"[jarvis_runner] Task {task_id} ended with state={state}: {note}", file=sys.stderr)
-            _maybe_delete_ui_chat(client, task_id, getattr(args, "keep_ui_chat", False))
+            _maybe_delete_ui_chat(client, task_id, getattr(args, "keep_ui_chat", False), force_delete=is_ephemeral_overflow)
             return EXIT_TASK_FAILED
 
 
@@ -1078,11 +1122,17 @@ def _is_bridge_chat(chat: dict) -> bool:
     )
 
 
-def _maybe_delete_ui_chat(client, chat_id: str, keep_ui_chat: bool = False) -> None:
+def _maybe_delete_ui_chat(
+    client,
+    chat_id: str,
+    keep_ui_chat: bool = False,
+    force_delete: bool = False,
+) -> None:
     """Remove temporary Bridger chat from AntiGem main Chat list after transcript capture."""
-    env_keep = os.environ.get("KEEP_JARVIS_UI_CHAT", "1").strip().lower()
-    if keep_ui_chat or env_keep in ("1", "true", "yes", "on"):
-        return
+    if not force_delete:
+        env_keep = os.environ.get("KEEP_JARVIS_UI_CHAT", "1").strip().lower()
+        if keep_ui_chat or env_keep in ("1", "true", "yes", "on"):
+            return
     try:
         client.call_tool("jarvis_delete_chat", {"id": chat_id, "confirm": True})
     except Exception:
