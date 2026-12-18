@@ -15,7 +15,7 @@ Drop `.md` or `.txt` files into `gdrive:AntiGem_Bridge/inbox/`. Optional header 
 | `# REPLY:` | `drive`, `email`, `both` | Override global `REPLY_MODE` (default `drive`). If `email` fails, Bridger automatically falls back to Drive `outbox/`. |
 | `# NOTIFY:` | `none`, `email` | Legacy alias kept for backward compatibility (`none` → `drive`, `email` → `both` when `# REPLY:` is omitted). |
 | `# PROJECT:` | `<project_name>` | Scope execution to `~/projects/<project_name>` (or `Gemini Bridge - <project>`). |
-| `# CHAT:` | `<chat_slug>` | Route email subjects to `[<Tag>:<chat_slug>]`. |
+| `# CHAT:` | `<chat_slug>` | **Required on EVERY task** (`bash`, `mcp`, `agent`, `harness`, subagents). Routes email subjects to `[<Tag>:<chat_slug>]` AND strictly groups all On-device logs + reusable agent chats into one single chat named after `chats/<slug>.json`'s `title`. |
 | `# TO_EMAIL:` | `<gmail_address>` | **Required whenever Gmail reply mode (`# REPLY: email`/`both` or `# NOTIFY: email`) is used.** Pre-tells AntiGem which Gmail address to send the reply to (supports multi-Gmail `.env` matching via `GMAIL_ADDRESS_<N>` or `GMAIL_ACCOUNTS`). |
 | `# HOP:` | `N/M` | Track multi-hop sequential workflows. |
 | `# BATCH:` | `<batch_id> <total>` | Fan-in batch execution and combined summary notification. |
@@ -60,3 +60,10 @@ To avoid $O(N^2)$ context bloat in the main cloud session from synchronous $N$-t
 - **AntiGem Ledger Sanitization:** `bridger_ledger.py` strips `<!-- thought:ID -->`, `<details>Thinking Process</details>`, `<antigem-expansion>`, `
 ` progress-bar spam, and duplicate background blocks, extracts structured tool calls with exit codes, and recovers truncated `file://` step outputs into `~/.antigem_bridge/logs/raw/`.
 - **Sidebar Interop Tagging:** Automated chats are prefixed `[Bridger:Agent]`, `[Bridger:Harness]`, `[Bridger:Subagent]`, or `[Bridger:Swarm]` for clean filtering in AntiGem's sidebar.
+
+## Bridger v2.6 — Strict Single-Chat Routing & On-Device Mirroring
+- **Strict `--chat`-Only Reuse (`jarvis_runner.py`):** Persistent agent chats in `project_chats.json` are keyed strictly by `agent:chat:<chat_slug>` — **never** by `agent:project`. Tasks without `# CHAT:` always start an isolated chat and never hijack another conversation.
+- **Cross-Project Title Match & Ownership Guard:** When `--chat <chat_slug>` is set, `jarvis_runner.py` searches `jarvis_list_chats` across all projects for the exact Gemini chat title (ignoring any `chat_id` already owned by another `chat_slug`).
+- **Ephemeral Overflow Cleanup:** If a parallel agent task arrives while the primary `<chat_slug>` chat is busy (`running == True`), it spawns an ephemeral overflow chat that auto-deletes via `jarvis_delete_chat` right after transcript capture.
+- **On-Device Single-Chat Default (`ui_activity_logger.py`):** Defaults to `BRIDGER_CHAT_STORE=local` and `BRIDGER_LOCAL_SUBAGENT_CHATS=0` so every interaction from a Gemini chat appends inside **one** On-device chat (`bridger_chat_<slug>`) named after `chats/<slug>.json`'s `title`.
+- **Auto-Restart on App Open:** `bridger_autostart.sh --on-app-open` (`BRIDGER_AUTO_RESTART_ON_OPEN=1`, 10s cooldown) restarts Bridger cleanly when AntiGem opens or reopens, configurable in `/setup`.
