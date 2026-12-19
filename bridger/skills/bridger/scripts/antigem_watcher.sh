@@ -56,6 +56,7 @@ _load_env_defaults() {
       POLL_INTERVAL)    if [[ -z "${POLL_INTERVAL:-}" ]]; then POLL_INTERVAL="$val"; fi ;;
       MAX_WORKERS)      if [[ -z "${MAX_WORKERS:-}" ]]; then MAX_WORKERS="$val"; fi ;;
       ALERT_ON_ERROR)       if [[ -z "${ALERT_ON_ERROR:-}" ]]; then ALERT_ON_ERROR="$val"; fi ;;
+      ALERT_USE_DONE_TAG)   if [[ -z "${ALERT_USE_DONE_TAG:-}" ]]; then ALERT_USE_DONE_TAG="$val"; fi ;;
       CHATS_SYNC_EVERY)     if [[ -z "${CHATS_SYNC_EVERY:-}" ]]; then CHATS_SYNC_EVERY="$val"; fi ;;
       EMAIL_FORMAT)         if [[ -z "${EMAIL_FORMAT:-}" ]]; then EMAIL_FORMAT="${val,,}"; fi ;;
       OUTBOX_ARCHIVE_HOURS) if [[ -z "${OUTBOX_ARCHIVE_HOURS:-}" ]]; then OUTBOX_ARCHIVE_HOURS="$val"; fi ;;
@@ -112,6 +113,7 @@ esac
 AGENT_BIN="${AGENT_BIN:-agy}"
 MAX_WORKERS="${MAX_WORKERS:-3}"
 ALERT_ON_ERROR="${ALERT_ON_ERROR:-1}"
+ALERT_USE_DONE_TAG="${ALERT_USE_DONE_TAG:-1}"
 EMAIL_FORMAT="${EMAIL_FORMAT:-minimal}"
 EMAIL_FORMAT="${EMAIL_FORMAT,,}"
 case "$EMAIL_FORMAT" in
@@ -654,17 +656,13 @@ notify_task_email() {
   local summary_tmp
   summary_tmp="$(mktemp)"
 
-  if [[ -z "$batch_id" || -n "$force_tag" ]]; then
+  if [[ -z "$batch_id" || -n "$force_tag" || ( "$exit_code" -ne 0 && "$ALERT_ON_ERROR" == "1" ) ]]; then
     local tag="AntiGem-Done"
     if [[ -n "$force_tag" ]]; then
       tag="$force_tag"
-    elif [[ "$exit_code" -ne 0 && "$ALERT_ON_ERROR" == "1" ]]; then
+    elif [[ "$exit_code" -ne 0 && "$ALERT_USE_DONE_TAG" != "1" ]]; then
       tag="AntiGem-Alert"
-    elif [[ "$task_mode" == "agent" ]]; then
-      if [[ "$exit_code" -ne 0 ]] && ! _has_agent_output "$output"; then
-        tag="AntiGem-Alert"
-      fi
-    elif [[ "$exit_code" -ne 0 ]]; then
+    elif [[ "$exit_code" -ne 0 && -n "$batch_id" ]]; then
       tag="AntiGem-Alert"
     fi
 
@@ -706,7 +704,7 @@ notify_task_email() {
 
     local gmail_args=(
       --tag "$tag"
-      --subject-suffix "$base_name (exit $exit_code)"
+      --subject-suffix "$( [[ "$exit_code" -ne 0 ]] && echo "FAILED: " )$base_name (exit $exit_code)"
       --body-file "$summary_tmp"
       --env-file "$ENV_FILE"
     )
@@ -1104,7 +1102,9 @@ process_task() {
     drive)
       rclone copyto "$out_file" "${BRIDGER_REMOTE_ROOT}outbox/$outbox_basename" --quiet || true
       if [[ "$exit_code" -ne 0 && "$ALERT_ON_ERROR" == "1" ]]; then
-        notify_task_email           "$base_name"           "$outbox_basename"           "$task_project"           "$display_agent"           "$exit_code"           "$task_hop"           "$task_batch_id"           "$task_batch_total"           "$output"           "$stamp"           "$task_mode"           "$task_chat"           "AntiGem-Alert"           "$task_to_email" || true
+        local err_tag="AntiGem-Alert"
+        [[ "$ALERT_USE_DONE_TAG" == "1" ]] && err_tag="AntiGem-Done"
+        notify_task_email           "$base_name"           "$outbox_basename"           "$task_project"           "$display_agent"           "$exit_code"           "$task_hop"           "$task_batch_id"           "$task_batch_total"           "$output"           "$stamp"           "$task_mode"           "$task_chat"           "$err_tag"           "$task_to_email" || true
       fi
       ;;
     email)

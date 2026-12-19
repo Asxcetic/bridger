@@ -481,3 +481,13 @@ class TestAntiFragilityHardening(unittest.TestCase):
             self.assertIn("--tag AntiGem-Alert", captured)
             self.assertIn("status=STILL_RUNNING", captured)
             self.assertIn("task=task_slow.md", captured)
+
+
+class TestNonZeroExitEmailPing(unittest.TestCase):
+    def test_nonzero_exit_uses_done_tag_by_default(self):
+        watcher = Path(__file__).resolve().parent.parent / "bridger" / "skills" / "bridger" / "scripts" / "antigem_watcher.sh"
+        content = watcher.read_text(encoding="utf-8")
+        self.assertIn('ALERT_USE_DONE_TAG="${ALERT_USE_DONE_TAG:-1}"', content)
+        self.assertIn('FAILED: ', content)
+        self.assertIn('err_tag="AntiGem-Done"', content)
+        self.assertIn('if [[ -z "$batch_id" || -n "$force_tag" || ( "$exit_code" -ne 0 && "$ALERT_ON_ERROR" == "1" ) ]]; then', content)
